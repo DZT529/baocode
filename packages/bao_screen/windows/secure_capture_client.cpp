@@ -134,17 +134,80 @@ bool ControlIo(HANDLE pipe, bool write, void* buffer, DWORD size, DWORD timeout,
   return true;
 }
 
+bool BrokerServiceCanBecomeReady() {
+  SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+  if (!manager) return false;
+  SC_HANDLE service = OpenServiceW(manager, kSecureCaptureServiceName,
+                                  SERVICE_QUERY_STATUS);
+  CloseServiceHandle(manager);
+  if (!service) return false;
+  SERVICE_STATUS_PROCESS status = {};
+  DWORD bytes = 0;
+  const bool ready = QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+      reinterpret_cast<LPBYTE>(&status), sizeof(status), &bytes) &&
+      (status.dwCurrentState == SERVICE_START_PENDING ||
+       status.dwCurrentState == SERVICE_RUNNING);
+  CloseServiceHandle(service);
+  return ready;
+}
+
+bool TransientControlPipeError(DWORD code) {
+  return code == ERROR_FILE_NOT_FOUND || code == ERROR_PIPE_BUSY ||
+         code == ERROR_SEM_TIMEOUT;
+}
+
+HANDLE OpenControlPipe(const wchar_t* name, DWORD ready_timeout,
+                       bool (*service_can_be_ready)(), std::string* error) {
+  const ULONGLONG started = GetTickCount64();
+  DWORD code = ERROR_FILE_NOT_FOUND;
+  const char* operation = "capture_service_unavailable";
+  for (;;) {
+    const ULONGLONG elapsed = GetTickCount64() - started;
+    if (ready_timeout && elapsed >= ready_timeout) break;
+    const DWORD wait = ready_timeout
+        ? static_cast<DWORD>(std::min<ULONGLONG>(500, ready_timeout - elapsed))
+        : 500;
+    if (WaitNamedPipeW(name, wait)) {
+      HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+          OPEN_EXISTING,
+          FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+          nullptr);
+      if (pipe != INVALID_HANDLE_VALUE) return pipe;
+      code = GetLastError();
+      operation = "capture_control_open";
+    } else {
+      code = GetLastError();
+      operation = "capture_service_unavailable";
+    }
+    // A service may report RUNNING before startup recovery creates the pipe.
+    // Only privacy start/inspect wait for that gap; a stopped service and
+    // permanent access/path failures keep their immediate failure behavior.
+    if (!ready_timeout || !TransientControlPipeError(code) ||
+        !service_can_be_ready()) break;
+    const ULONGLONG after_attempt = GetTickCount64() - started;
+    if (after_attempt >= ready_timeout) break;
+    Sleep(static_cast<DWORD>(
+        std::min<ULONGLONG>(100, ready_timeout - after_attempt)));
+  }
+  SetError(error, operation, code);
+  return INVALID_HANDLE_VALUE;
+}
+
+DWORD ControlReplyTimeout(SecureCaptureCommand command) {
+  if (command == SecureCaptureCommand::kPrivacyStop) return 30000;
+  if (command == SecureCaptureCommand::kPrivacyStart ||
+      command == SecureCaptureCommand::kPrivacyInspect) return 15000;
+  return command == SecureCaptureCommand::kStop ? 1000 : 4000;
+}
+
 bool SendControl(const SecureCaptureRequest& request, SecureCaptureReply* reply,
                  DWORD* broker_pid, std::string* error) {
-  if (!WaitNamedPipeW(kSecureCaptureControlPipe, 500)) {
-    SetError(error, "capture_service_unavailable", GetLastError());
-    return false;
-  }
-  ScopedHandle pipe(CreateFileW(kSecureCaptureControlPipe,
-      GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-      nullptr));
-  if (!pipe) { SetError(error, "capture_control_open", GetLastError()); return false; }
+  const bool wait_for_service =
+      request.command == SecureCaptureCommand::kPrivacyStart ||
+      request.command == SecureCaptureCommand::kPrivacyInspect;
+  ScopedHandle pipe(OpenControlPipe(kSecureCaptureControlPipe,
+      wait_for_service ? 15000 : 0, BrokerServiceCanBecomeReady, error));
+  if (!pipe) return false;
   // Identification-only SQOS also prevents an impostor pipe from using our token.
   if (!TrustedBroker(pipe.get(), broker_pid, error)) return false;
   DWORD mode = PIPE_READMODE_MESSAGE;
@@ -152,7 +215,7 @@ bool SendControl(const SecureCaptureRequest& request, SecureCaptureReply* reply,
     SetError(error, "capture_control_mode", GetLastError()); return false;
   }
   SecureCaptureRequest copy = request;
-  const DWORD timeout = request.command == SecureCaptureCommand::kStop ? 1000 : 4000;
+  const DWORD timeout = ControlReplyTimeout(request.command);
   if (!ControlIo(pipe.get(), true, &copy, sizeof(copy), timeout, error) ||
       !ControlIo(pipe.get(), false, reply, sizeof(*reply), timeout, error))
     return false;
@@ -183,6 +246,66 @@ bool ValidFramePipe(const wchar_t (&name)[128]) {
 }
 
 }  // namespace
+
+bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out) {
+  if (error_out) error_out->clear();
+  if (!device_name) {
+    SetError(error_out, "privacy_parameters", ERROR_INVALID_PARAMETER);
+    return false;
+  }
+  device_name->clear();
+  SecureCaptureRequest request;
+  request.command = SecureCaptureCommand::kPrivacyStart;
+  SecureCaptureReply reply;
+  DWORD broker_pid = 0;
+  if (!SendControl(request, &reply, &broker_pid, error_out)) {
+    return false;
+  }
+  // Privacy replies reuse frame_pipe for the actual GDI display device name.
+  const wchar_t* end = wmemchr(reply.frame_pipe, L'\0',
+                               std::size(reply.frame_pipe));
+  if (!end || end == reply.frame_pipe ||
+      static_cast<size_t>(end - reply.frame_pipe) >=
+          std::size(request.device_name)) {
+    SetError(error_out, "privacy_device_reply", ERROR_INVALID_DATA);
+    return false;
+  }
+  device_name->assign(reply.frame_pipe,
+                      static_cast<size_t>(end - reply.frame_pipe));
+  return true;
+}
+
+bool StopRemotePrivacy(std::string* error_out) {
+  if (error_out) error_out->clear();
+  SecureCaptureRequest request;
+  request.command = SecureCaptureCommand::kPrivacyStop;
+  SecureCaptureReply reply;
+  DWORD broker_pid = 0;
+  return SendControl(request, &reply, &broker_pid, error_out);
+}
+
+bool InspectRemotePrivacy(std::wstring* status, std::string* error_out) {
+  if (error_out) error_out->clear();
+  if (!status) {
+    SetError(error_out, "privacy_parameters", ERROR_INVALID_PARAMETER);
+    return false;
+  }
+  status->clear();
+  SecureCaptureRequest request;
+  request.command = SecureCaptureCommand::kPrivacyInspect;
+  SecureCaptureReply reply;
+  DWORD broker_pid = 0;
+  if (!SendControl(request, &reply, &broker_pid, error_out)) return false;
+  const wchar_t* end = wmemchr(reply.frame_pipe, L'\0',
+                               std::size(reply.frame_pipe));
+  if (!end || end == reply.frame_pipe) {
+    SetError(error_out, "privacy_inspect_reply", ERROR_INVALID_DATA);
+    return false;
+  }
+  status->assign(reply.frame_pipe,
+                 static_cast<size_t>(end - reply.frame_pipe));
+  return true;
+}
 
 SecureCaptureClient::~SecureCaptureClient() { Stop(); }
 

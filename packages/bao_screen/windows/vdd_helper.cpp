@@ -37,6 +37,7 @@
 #include <wintrust.h>
 #include <wtsapi32.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -350,20 +351,34 @@ bool StopAndDeleteService() {
   return true;
 }
 
-void StopServiceIfRunning(SC_HANDLE svc) {
-  if (!svc) return;
-  SERVICE_STATUS status = {};
-  if (!QueryServiceStatus(svc, &status) ||
-      status.dwCurrentState == SERVICE_STOPPED) {
-    return;
+bool StopServiceIfRunning(SC_HANDLE svc) {
+  if (!svc) {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return false;
   }
-  ControlService(svc, SERVICE_CONTROL_STOP, &status);
-  for (int i = 0; i < 40; ++i) {
-    if (!QueryServiceStatus(svc, &status) ||
-        status.dwCurrentState == SERVICE_STOPPED) {
-      break;
+  const ULONGLONG started = GetTickCount64();
+  SERVICE_STATUS status = {};
+  if (!QueryServiceStatus(svc, &status)) return false;
+  if (status.dwCurrentState == SERVICE_STOPPED) return true;
+  if (status.dwCurrentState != SERVICE_STOP_PENDING &&
+      !ControlService(svc, SERVICE_CONTROL_STOP, &status)) {
+    const DWORD code = GetLastError();
+    if (code != ERROR_SERVICE_NOT_ACTIVE) return false;
+    // The service may have stopped between the query and the stop request.
+    if (!QueryServiceStatus(svc, &status)) return false;
+    if (status.dwCurrentState == SERVICE_STOPPED) return true;
+    SetLastError(code);
+    return false;
+  }
+  for (;;) {
+    if (!QueryServiceStatus(svc, &status)) return false;
+    if (status.dwCurrentState == SERVICE_STOPPED) return true;
+    const ULONGLONG elapsed = GetTickCount64() - started;
+    if (elapsed >= 30000) {
+      SetLastError(ERROR_TIMEOUT);
+      return false;
     }
-    Sleep(100);
+    Sleep(static_cast<DWORD>(std::min<ULONGLONG>(100, 30000 - elapsed)));
   }
 }
 
@@ -376,7 +391,20 @@ bool InstallAndStartService() {
 
   SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS);
   if (svc) {
-    StopServiceIfRunning(svc);
+    if (!StopServiceIfRunning(svc)) {
+      const DWORD code = GetLastError();
+      CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      SetLastError(code);
+      return false;
+    }
+  } else {
+    const DWORD code = GetLastError();
+    if (code != ERROR_SERVICE_DOES_NOT_EXIST) {
+      CloseServiceHandle(scm);
+      SetLastError(code);
+      return false;
+    }
   }
 
   // A SYSTEM service never executes binaries from an ordinary user's folder.
@@ -563,7 +591,7 @@ void OwnerWatchdogLoop() {
         owned = (g_owner_pid != 0);
         ClearOwnerLocked();
       }
-      if (owned) {
+      if (owned && bao_screen::WaitForSecurePrivacyRestore()) {
         DisableAllVddNodes();
       }
       break;
@@ -582,7 +610,7 @@ void OwnerWatchdogLoop() {
           should_disable = true;
         }
       }
-      if (should_disable) {
+      if (should_disable && bao_screen::WaitForSecurePrivacyRestore()) {
         DisableAllVddNodes();
       }
     }
@@ -677,6 +705,30 @@ DWORD WINAPI ServiceCtrlHandler(DWORD ctrl, DWORD /*event_type*/,
   return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+bool ControlPipeIo(HANDLE pipe, HANDLE stop_event, bool write, void* data,
+                   DWORD size, DWORD timeout) {
+  if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) return false;
+  HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!event) return false;
+  OVERLAPPED operation = {};
+  operation.hEvent = event;
+  DWORD transferred = 0;
+  BOOL ok = write ? WriteFile(pipe, data, size, &transferred, &operation)
+                  : ReadFile(pipe, data, size, &transferred, &operation);
+  if (!ok && GetLastError() == ERROR_IO_PENDING) {
+    HANDLE waits[] = {stop_event, event};
+    if (WaitForMultipleObjects(2, waits, FALSE, timeout) != WAIT_OBJECT_0 + 1) {
+      CancelIoEx(pipe, &operation);
+      GetOverlappedResult(pipe, &operation, &transferred, TRUE);
+      CloseHandle(event);
+      return false;
+    }
+    ok = GetOverlappedResult(pipe, &operation, &transferred, FALSE);
+  }
+  CloseHandle(event);
+  return ok && transferred == size;
+}
+
 void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
   g_status_handle =
       RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandler, nullptr);
@@ -768,20 +820,14 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
           cmd.pop_back();
         }
         std::string resp = HandlePipeCommand(cmd, client_pid);
-        DWORD written = 0;
-        OVERLAPPED wov = {};
-        wov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        BOOL wok = WriteFile(pipe, resp.data(),
-                             static_cast<DWORD>(resp.size()), &written, &wov);
-        if (!wok && GetLastError() == ERROR_IO_PENDING) {
-          if (WaitForSingleObject(wov.hEvent, 2000) == WAIT_OBJECT_0) {
-            GetOverlappedResult(pipe, &wov, &written, FALSE);
-          } else {
-            CancelIoEx(pipe, &wov);
-          }
+        if (ControlPipeIo(pipe, g_stop_event, true, resp.data(),
+                          static_cast<DWORD>(resp.size()), 2000)) {
+          // Let the client read its reply and close, with a bounded wait that
+          // service Stop can interrupt. Flushing would wait forever for a
+          // connected client that does not read its reply.
+          BYTE unused = 0;
+          ControlPipeIo(pipe, g_stop_event, false, &unused, sizeof(unused), 500);
         }
-        if (wov.hEvent) CloseHandle(wov.hEvent);
-        FlushFileBuffers(pipe);
       }
       DisconnectNamedPipe(pipe);
     }

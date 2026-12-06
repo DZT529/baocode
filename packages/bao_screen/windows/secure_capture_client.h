@@ -15,6 +15,13 @@
 
 namespace bao_screen {
 
+// These operations retain the broker's host-image and interactive-logon checks.
+// Privacy is independent of capture restarts; stop it only at session teardown.
+// A failed start reply may follow activation, so its owner must still stop it.
+bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out);
+bool StopRemotePrivacy(std::string* error_out = nullptr);
+bool InspectRemotePrivacy(std::wstring* status, std::string* error_out);
+
 class SecureCaptureClient {
  public:
   SecureCaptureClient() = default;

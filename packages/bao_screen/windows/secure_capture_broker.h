@@ -20,6 +20,9 @@ void RemoveSecureCaptureServiceFiles();
 
 // Owns its pipe and all processes it creates until stop_event is signalled.
 void RunSecureCaptureBroker(HANDLE stop_event);
+// The legacy VDD owner watchdog must not remove the display before the
+// independent privacy guard restores the physical monitor paths.
+bool WaitForSecurePrivacyRestore();
 
 }  // namespace bao_screen
 #endif  // BAO_SCREEN_WINDOWS_SECURE_CAPTURE_BROKER_H_

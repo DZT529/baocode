@@ -58,6 +58,11 @@ target_link_libraries(baocode-vdd-helper PRIVATE
 
 add_executable(baocode-secure-capture-worker WIN32
   "secure_capture_worker.cpp"
+  "privacy_display.cpp"
+  "privacy_display.h"
+  "privacy_windows.cpp"
+  "privacy_windows.h"
+  "privacy_guard_protocol.h"
   "secure_capture_protocol.h"
   "dxgi_capture.cpp"
   "dxgi_capture.h"
@@ -79,6 +84,9 @@ target_link_libraries(baocode-secure-capture-worker PRIVATE
   dxguid
   gdi32
   ole32
+  setupapi
+  cfgmgr32
+  dwmapi
   user32
   wtsapi32
 )

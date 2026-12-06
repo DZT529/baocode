@@ -6,11 +6,15 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <sddl.h>
 #include <wtsapi32.h>
 
 #include "secure_capture_protocol.h"
 #include "dxgi_capture.h"
 #include "win_input.h"
+#include "privacy_display.h"
+#include "privacy_guard_protocol.h"
+#include "secure_capture_broker.h"
 
 #include <algorithm>
 #include <cmath>
@@ -584,6 +588,7 @@ class CaptureSession {
     std::vector<uint8_t> nv12;
     std::vector<uint8_t> previous;
     ULONGLONG next_tick = GetTickCount64();
+    ULONGLONG last_frame_tick = 0;
     DWORD fraction = 0;
     while (WaitForSingleObject(stop_.get(), 0) == WAIT_TIMEOUT) {
       const ULONGLONG now = GetTickCount64();
@@ -613,10 +618,17 @@ class CaptureSession {
         ++next_tick;
         fraction -= options_.fps;
       }
-      if (!updated) continue;
+      // A static desktop still needs a liveness frame for privacy's bounded
+      // failure recovery. Only publish after acquisition and desktop checks.
+      const bool heartbeat = !previous.empty() && tick - last_frame_tick >= 2000;
+      if (!updated) {
+        if (!heartbeat) continue;
+        nv12 = previous;
+      }
       if (nv12.size() != expected) return {ERROR_INVALID_DATA, false};
-      if (nv12 == previous) continue;
+      if (nv12 == previous && !heartbeat) continue;
       previous = nv12;
+      last_frame_tick = tick;
       Frame frame;
       frame.width = width;
       frame.height = height;
@@ -1389,9 +1401,178 @@ DWORD Run(const Options& options) {
   }
 }
 
+// A privacy guard deliberately runs outside the capture worker's kill-on-close
+// job. Capture restarts must never destroy the process holding recovery state.
+DWORD InspectPrivacy(std::wstring* result) {
+  return bao_screen::PrivacyDisplay::InspectStatus(result);
+}
+
+DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
+  const bool recovery = argc > 1 &&
+      std::wcscmp(argv[1], L"--privacy-recover") == 0;
+  const bool inspect = argc > 1 &&
+      std::wcscmp(argv[1], L"--privacy-inspect") == 0;
+  if (argc != 8 || (!recovery && !inspect &&
+      std::wcscmp(argv[1], L"--privacy-guard") != 0) ||
+      std::wcscmp(argv[3], L"--session") != 0 ||
+      std::wcscmp(argv[5], L"--broker-pid") != 0)
+    return ERROR_INVALID_PARAMETER;
+  const std::wstring name = argv[2];
+  const std::wstring prefix = bao_screen::kPrivacyObjectPrefix;
+  if (name.size() != prefix.size() + 36 ||
+      name.compare(0, prefix.size(), prefix) != 0)
+    return ERROR_INVALID_NAME;
+  for (size_t i = prefix.size(); i < name.size(); ++i) {
+    const size_t offset = i - prefix.size();
+    const wchar_t ch = name[i];
+    if (offset == 8 || offset == 13 || offset == 18 || offset == 23) {
+      if (ch != L'-') return ERROR_INVALID_NAME;
+    } else if (!((ch >= L'0' && ch <= L'9') ||
+                 (ch >= L'a' && ch <= L'f') ||
+                 (ch >= L'A' && ch <= L'F'))) return ERROR_INVALID_NAME;
+  }
+  DWORD session = 0;
+  DWORD broker_pid = 0;
+  DWORD host_pid = 0;
+  if (!Number(argv[4], MAXDWORD - 1, &session) || !session ||
+      !Number(argv[6], MAXDWORD - 1, &broker_pid) || !broker_pid ||
+      !Number(argv[7], MAXDWORD - 1, &host_pid) ||
+      (!recovery && !inspect && !host_pid))
+    return ERROR_INVALID_PARAMETER;
+  DWORD error = ValidateWorker(session);
+  if (error) return error;
+  Handle broker(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                            FALSE, broker_pid));
+  if (!broker || WaitForSingleObject(broker.get(), 0) != WAIT_TIMEOUT)
+    return ERROR_ACCESS_DENIED;
+  wchar_t windows[MAX_PATH] = {};
+  wchar_t image[MAX_PATH] = {};
+  DWORD image_size = MAX_PATH;
+  const UINT windows_size = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+  if (!windows_size || windows_size >= MAX_PATH ||
+      !QueryFullProcessImageNameW(broker.get(), 0, image, &image_size) ||
+      _wcsicmp(image, (std::wstring(windows) + L"\\System32\\" +
+          bao_screen::kSecureCaptureServiceDirectory + L"\\" +
+          bao_screen::kSecureCaptureHelperFile).c_str()) != 0)
+    return ERROR_ACCESS_DENIED;
+  HANDLE raw_token = nullptr;
+  if (!OpenProcessToken(broker.get(), TOKEN_QUERY, &raw_token))
+    return ERROR_ACCESS_DENIED;
+  Handle broker_token(raw_token);
+  std::vector<BYTE> broker_user;
+  error = TokenBuffer(broker_token.get(), TokenUser, &broker_user);
+  if (error || !IsWellKnownSid(
+      reinterpret_cast<TOKEN_USER*>(broker_user.data())->User.Sid,
+      WinLocalSystemSid)) return ERROR_ACCESS_DENIED;
+  Handle stop(OpenEventW(SYNCHRONIZE, FALSE, (name + L"-stop").c_str()));
+  Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE,
+                          (name + L"-ready").c_str()));
+  Handle mapping(OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
+                                  (name + L"-state").c_str()));
+  if (!stop || !ready || !mapping) return ERROR_ACCESS_DENIED;
+  auto* state = static_cast<bao_screen::PrivacyGuardState*>(MapViewOfFile(
+      mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+      sizeof(bao_screen::PrivacyGuardState)));
+  if (!state) return LastErrorOr(ERROR_INVALID_DATA);
+  if (state->magic != bao_screen::kPrivacyStateMagic ||
+      state->session != session || state->broker_pid != broker_pid ||
+      state->host_pid != host_pid) {
+    UnmapViewOfFile(state);
+    return ERROR_ACCESS_DENIED;
+  }
+  if (inspect) {
+    std::wstring status;
+    error = InspectPrivacy(&status);
+    if (!error) wcscpy_s(state->diagnostics, status.c_str());
+    state->error = error;
+    MemoryBarrier();
+    SetEvent(ready.get());
+    UnmapViewOfFile(state);
+    return error;
+  }
+  // A restarted broker can launch recovery while the previous guard is still
+  // reacting to its broker's death. Serialize these processes, not just threads.
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &descriptor, nullptr)) {
+    UnmapViewOfFile(state);
+    return ERROR_ACCESS_DENIED;
+  }
+  SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
+  Handle mutex(CreateMutexW(&attributes, FALSE,
+                            L"Global\\BaoCodePrivacyDisplayGuard"));
+  LocalFree(descriptor);
+  const DWORD mutex_wait = mutex
+      ? WaitForSingleObject(mutex.get(), 12000) : WAIT_FAILED;
+  if (mutex_wait != WAIT_OBJECT_0 && mutex_wait != WAIT_ABANDONED) {
+    state->error = mutex_wait == WAIT_TIMEOUT ? ERROR_BUSY : ERROR_ACCESS_DENIED;
+    state->restore_error = state->error;
+    SetEvent(ready.get());
+    error = state->error;
+    UnmapViewOfFile(state);
+    return error;
+  }
+  struct MutexOwner {
+    HANDLE value;
+    ~MutexOwner() { ReleaseMutex(value); }
+  } mutex_owner{mutex.get()};
+  bao_screen::PrivacyDisplay display;
+  BoundHost host;
+  bool enabled = state->enabled_vdd != 0;
+  if (recovery) {
+    error = bao_screen::PrivacyDisplay::Recover(true);
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+      error = ERROR_SUCCESS;
+  } else {
+    Options options;
+    options.host_pid = host_pid;
+    options.session = session;
+    error = host.Bind(options);
+    if (!error && WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT)
+      error = ERROR_CANCELLED;
+    bao_screen::PrivacyDisplayInfo info;
+    if (!error) error = display.Begin(&info);
+    if (!error) wcscpy_s(state->device_name, info.device_name.c_str());
+    state->error = error;
+    MemoryBarrier();
+    SetEvent(ready.get());
+    if (!error) {
+      HANDLE waits[] = {stop.get(), host.process.get(), broker.get()};
+      while (WaitForMultipleObjects(3, waits, FALSE, 500) == WAIT_TIMEOUT) {
+        if (host.Check() != ERROR_SUCCESS) break;
+      }
+      error = display.Restore(true);
+    } else {
+      // Begin rolls back on failure. Recover also handles a retained snapshot
+      // when that rollback failed, before any owned VDD is disabled.
+      const DWORD restored = bao_screen::PrivacyDisplay::Recover(true);
+      if (restored != ERROR_FILE_NOT_FOUND && restored != ERROR_PATH_NOT_FOUND)
+        error = restored;
+      else error = ERROR_SUCCESS;
+    }
+  }
+  if (!error && enabled) {
+    bool changed = false;
+    error = bao_screen::PrivacyDisplay::SetMttVddEnabled(false, &changed);
+  }
+  state->restore_error = error;
+  if (recovery) {
+    state->error = error;
+    MemoryBarrier();
+    SetEvent(ready.get());
+  }
+  UnmapViewOfFile(state);
+  return error;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+  if (argc > 1 && (std::wcscmp(argv[1], L"--privacy-guard") == 0 ||
+                   std::wcscmp(argv[1], L"--privacy-recover") == 0 ||
+                   std::wcscmp(argv[1], L"--privacy-inspect") == 0)) {
+    return static_cast<int>(RunPrivacyGuard(argc, argv));
+  }
   Options options;
   if (!ParseOptions(argc, argv, &options)) {
     std::fputs("Usage: baocode-secure-capture-worker --pipe <frame-prefix+GUID> "
