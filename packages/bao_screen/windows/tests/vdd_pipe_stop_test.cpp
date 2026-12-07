@@ -1,7 +1,21 @@
-// Isolated pipe regression fixture. Never invokes service or VDD commands.
+// Isolated pipe regression fixture. No service or real PnP operations.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <setupapi.h>
+
+namespace {
+HDEVINFO WINAPI TestGetClassDevsW(const GUID*, PCWSTR, HWND, DWORD);
+bool g_privacy_restored = false;
+int g_privacy_waits = 0;
+int g_vdd_queries = 0;
+}
+#define SetupDiGetClassDevsW TestGetClassDevsW
 #define wmain BaoCodeVddHelperEntryPointForTest
 #include "../vdd_helper.cpp"
 #undef wmain
+#undef SetupDiGetClassDevsW
 
 #include <cstdlib>
 
@@ -15,13 +29,22 @@ DWORD StageSecureCaptureServiceBinaries(const std::wstring&, std::wstring*) {
 }
 void RemoveSecureCaptureServiceFiles() {}
 void RunSecureCaptureBroker(HANDLE) { std::abort(); }
-bool WaitForSecurePrivacyRestore() { return false; }
+bool WaitForSecurePrivacyRestore() {
+  ++g_privacy_waits;
+  return g_privacy_restored;
+}
 }  // namespace bao_screen
 
 namespace {
 
 int g_checks = 0;
 int g_failures = 0;
+
+HDEVINFO WINAPI TestGetClassDevsW(const GUID*, PCWSTR, HWND, DWORD) {
+  ++g_vdd_queries;
+  SetLastError(ERROR_NO_MORE_ITEMS);
+  return INVALID_HANDLE_VALUE;
+}
 
 void Check(bool condition, const char* description) {
   ++g_checks;
@@ -204,9 +227,29 @@ void TestStoppedOrClosedClient() {
         "closed client returns failure without blocking");
 }
 
+void TestPendingPrivacyRejectsDisable() {
+  const DWORD owner = GetCurrentProcessId();
+  SetOwnerPid(owner);
+  Require(g_owner_pid == owner && g_owner_proc,
+          "create harmless current-process VDD owner");
+  const HANDLE previous_owner = g_owner_proc;
+  g_privacy_restored = false;
+  g_privacy_waits = 0;
+  g_vdd_queries = 0;
+  Check(HandlePipeCommand("DISABLE", owner) ==
+            "ERR privacy_recovery_pending\n",
+        "pending recovery rejects legacy disable explicitly");
+  Check(g_privacy_waits == 1 && g_vdd_queries == 0,
+        "pending recovery never queries or disables display devices");
+  Check(g_owner_pid == owner && g_owner_proc == previous_owner,
+        "pending recovery preserves owner and its process handle");
+  SetOwnerPid(0);
+}
+
 }  // namespace
 
 int wmain() {
+  TestPendingPrivacyRejectsDisable();
   TestDelayedReader("OK installed=1 enabled=1 started=1\n");
   TestDelayedReader("OK enabled=1\n");
   TestDelayedReader("OK enabled=0\n");

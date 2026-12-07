@@ -686,6 +686,9 @@ std::string HandlePipeCommand(const std::string& cmd, DWORD client_pid) {
     return "ERR enable_failed\n";
   }
   if (cmd == "DISABLE") {
+    if (!bao_screen::WaitForSecurePrivacyRestore()) {
+      return "ERR privacy_recovery_pending\n";
+    }
     SetOwnerPid(0);
     if (DisableAllVddNodes()) {
       return "OK enabled=0\n";

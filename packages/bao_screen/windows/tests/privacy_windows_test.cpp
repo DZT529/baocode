@@ -143,6 +143,52 @@ void TestOwnedWindows() {
   for (HWND window : fixtures)
     if (window != hidden && window != hidden_owned)
       ShowWindow(window, SW_SHOWNOACTIVATE);
+  for (bool restore_to_maximized : {false, true}) {
+    HWND window = create(0, nullptr);
+    ShowWindow(window, restore_to_maximized ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE);
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    WindowPlacementRecord saved_minimized = {};
+    Check(ReadWindowRecord(window, session, &saved_minimized),
+          "minimized restore target snapshotted");
+    Check(((saved_minimized.placement.flags & WPF_RESTORETOMAXIMIZED) != 0) ==
+        restore_to_maximized, "saved minimized reopen state");
+
+    // Change both the normal rectangle and the minimized window's reopen state,
+    // as can happen when the user operates it on the temporary virtual output.
+    ShowWindow(window, SW_RESTORE);
+    ShowWindow(window, SW_RESTORE);
+    Check(SetWindowPos(window, nullptr, x + 200, y + 100, 500, 350,
+        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER),
+        "minimized fixture normal rectangle displaced");
+    if (!restore_to_maximized) ShowWindow(window, SW_SHOWMAXIMIZED);
+    ShowWindow(window, SW_SHOWMINNOACTIVE);
+    WINDOWPLACEMENT current = {};
+    current.length = sizeof(current);
+    Check(GetWindowPlacement(window, &current) &&
+        ((current.flags & WPF_RESTORETOMAXIMIZED) != 0) != restore_to_maximized,
+        "minimized fixture reopen state changed");
+
+    PrivacyWindowRestoreSummary minimized_summary;
+    Check(RestoreWindowList({saved_minimized}, {window}, session, list.monitors,
+        &minimized_summary) == ERROR_SUCCESS && minimized_summary.restored == 1 &&
+        !minimized_summary.failed && IsIconic(window),
+        "minimized fixture restored without opening it");
+    Check(GetWindowPlacement(window, &current) &&
+        ((current.flags & WPF_RESTORETOMAXIMIZED) != 0) == restore_to_maximized,
+        "minimized fixture original reopen state restored");
+    const auto& target_monitor = BestMonitor(saved_minimized.normal_screen_rect,
+                                            list.monitors);
+    Check(EqualRectValue(WorkspaceToScreen(current.rcNormalPosition, target_monitor),
+                         saved_minimized.normal_screen_rect),
+          "minimized fixture original normal rectangle restored");
+    ShowWindow(window, SW_RESTORE);
+    Check((IsZoomed(window) != FALSE) == restore_to_maximized &&
+        GetWindowPlacement(window, &current) &&
+        EqualRectValue(WorkspaceToScreen(current.rcNormalPosition, target_monitor),
+                       saved_minimized.normal_screen_rect),
+        "reopening minimized fixture retains original state and normal rectangle");
+    Check(DestroyWindow(window), "minimized reopen fixture destroyed");
+  }
   // These are on the test-only desktop, which is never made the input desktop.
   ShowWindow(minimized, SW_SHOWMINNOACTIVE);
   ShowWindow(maximized, SW_SHOWMAXIMIZED);

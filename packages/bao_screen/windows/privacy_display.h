@@ -38,8 +38,10 @@ struct PrivacyDisplayInfo {
 // Counts, sizes, checksum and mode indices are
 // validated before restore; native structure-size mismatches are rejected.
 // Restore and failed-Begin rollback save the idle display configuration; privacy
-// mode remains temporary. Successful restore rechecks active targets after window
-// restoration before removing the file. Failed restore preserves recovery state.
+// mode remains temporary. Successful restore rechecks each target's resolution,
+// desktop position (including the primary at the origin), rotation, and any
+// explicitly saved refresh rate after
+// window restoration before removing the file. Failed restore preserves recovery state.
 // Destruction of an active instance requests a locked restore; a failed locked
 // restore is never followed by an unlocked destructor fallback.
 class PrivacyDisplay {

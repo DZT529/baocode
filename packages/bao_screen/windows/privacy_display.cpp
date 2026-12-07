@@ -417,6 +417,31 @@ bool SameTargets(const Snapshot& expected, const Snapshot& actual) {
   return true;
 }
 
+bool RestoredTopologyMatches(const Snapshot& expected, const Snapshot& actual) {
+  if (!ValidSnapshot(expected) || !ValidSnapshot(actual) ||
+      !SameTargets(expected, actual)) return false;
+  for (const auto& path : expected.paths) {
+    const auto found = std::find_if(actual.paths.begin(), actual.paths.end(),
+        [&path](const auto& other) { return SameTarget(path, other); });
+    const auto& wanted = expected.modes[SourceIndex(path)].sourceMode;
+    const auto& restored = actual.modes[SourceIndex(*found)].sourceMode;
+    // Position also preserves which source occupies (0, 0), the primary display.
+    // Compare values through each path's indices, not mode enumeration order.
+    if (wanted.width != restored.width || wanted.height != restored.height ||
+        wanted.position.x != restored.position.x ||
+        wanted.position.y != restored.position.y ||
+        path.targetInfo.rotation != found->targetInfo.rotation) return false;
+    const auto& wanted_refresh = path.targetInfo.refreshRate;
+    const auto& restored_refresh = found->targetInfo.refreshRate;
+    if (wanted_refresh.Numerator && wanted_refresh.Denominator &&
+        (!restored_refresh.Numerator || !restored_refresh.Denominator ||
+         static_cast<uint64_t>(wanted_refresh.Numerator) * restored_refresh.Denominator !=
+             static_cast<uint64_t>(restored_refresh.Numerator) * wanted_refresh.Denominator))
+      return false;
+  }
+  return true;
+}
+
 uint64_t TargetFingerprint(const Snapshot& state) {
   std::vector<std::tuple<DWORD, DWORD, UINT32>> targets;
   for (const auto& path : state.paths) {
@@ -505,7 +530,7 @@ DWORD DeleteState(HANDLE file) {
 
 DWORD CompleteRestore(HANDLE file, const Snapshot& expected, DWORD window_error) {
   // Retain the original placements until both windows and the final active
-  // targets have been verified, including changes during window restoration.
+  // target layouts have been verified, including changes during window restoration.
   if (window_error) {
     ReportRecoveryError(L"windows", window_error);
     return window_error;
@@ -513,8 +538,8 @@ DWORD CompleteRestore(HANDLE file, const Snapshot& expected, DWORD window_error)
   Snapshot current;
   DWORD error = Query(kQueryFlags, &current);
   if (error) { ReportRecoveryError(L"final-query", error); return error; }
-  if (!SameTargets(expected, current)) {
-    ReportRecoveryError(L"final-targets", ERROR_BAD_CONFIGURATION);
+  if (!RestoredTopologyMatches(expected, current)) {
+    ReportRecoveryError(L"final-topology", ERROR_BAD_CONFIGURATION);
     return ERROR_BAD_CONFIGURATION;
   }
   error = DeleteState(file);
@@ -738,8 +763,8 @@ DWORD RestoreOnDesktop(bool lock_session) {
   Snapshot restored;
   error = Query(kQueryFlags, &restored);
   if (error != ERROR_SUCCESS) { ReportRecoveryError(L"query", error); return error; }
-  if (!SameTargets(original, restored)) {
-    ReportRecoveryError(L"targets", ERROR_BAD_CONFIGURATION);
+  if (!RestoredTopologyMatches(original, restored)) {
+    ReportRecoveryError(L"topology", ERROR_BAD_CONFIGURATION);
     return ERROR_BAD_CONFIGURATION;
   }
   PrivacyWindowRestoreSummary windows;
@@ -844,7 +869,7 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
     if (rollback == ERROR_SUCCESS) {
       Snapshot verified;
       rollback = Query(kQueryFlags, &verified);
-      if (rollback == ERROR_SUCCESS && SameTargets(original, verified)) {
+      if (rollback == ERROR_SUCCESS && RestoredTopologyMatches(original, verified)) {
         PrivacyWindowRestoreSummary windows;
         const DWORD window_error = RestorePrivacyWindows(original.windows, &windows);
         const DWORD complete_error = CompleteRestore(file.get(), original, window_error);

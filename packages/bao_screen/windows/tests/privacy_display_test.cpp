@@ -285,6 +285,76 @@ void TestPureOperations() {
   std::cout << "PASS: v1/v2 privacy serialization, window bounds, identity and topology tests\n";
 }
 
+void TestRestoredTopology() {
+  using namespace bao_screen;
+  auto expected = SyntheticTopology();
+  expected.modes[2].sourceMode.width = 1080;
+  expected.modes[2].sourceMode.height = 1920;
+  expected.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+  Check(RestoredTopologyMatches(expected, expected), "matching portrait dual display accepted");
+  auto actual = expected;
+  std::reverse(actual.paths.begin(), actual.paths.end());
+  Check(RestoredTopologyMatches(expected, actual), "target enumeration order does not affect layout");
+  std::swap(actual.modes[0], actual.modes[2]);
+  actual.paths[0].sourceInfo.modeInfoIdx = 0;
+  actual.paths[1].sourceInfo.sourceModeInfoIdx = 2;
+  Check(RestoredTopologyMatches(expected, actual), "source mode enumeration order does not affect layout");
+  // The snapshot already supports both classic and virtual-aware index fields.
+  actual = expected;
+  actual.paths[0].flags &= ~DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+  actual.paths[0].sourceInfo.modeInfoIdx = 0;
+  actual.paths[0].targetInfo.modeInfoIdx = 1;
+  Check(RestoredTopologyMatches(expected, actual), "equivalent classic mode indices accepted");
+  std::vector<Snapshot> wrong_layouts;
+  actual = expected;
+  actual.modes[0].sourceMode.width = 1280;
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.modes[2].sourceMode.height = 1080;
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.modes[0].sourceMode.position.x += 100;
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.modes[0].sourceMode.position.y = 0;
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  std::swap(actual.modes[0].sourceMode.position, actual.modes[2].sourceMode.position);
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+  wrong_layouts.push_back(actual);
+  for (const auto& wrong : wrong_layouts) {
+    Check(SameTargets(expected, wrong) && !RestoredTopologyMatches(expected, wrong),
+        "same target IDs cannot hide wrong resolution, position, primary or rotation");
+  }
+  actual = expected;
+  actual.paths[0].sourceInfo.sourceModeInfoIdx = 100;
+  Check(!RestoredTopologyMatches(expected, actual), "invalid source index rejected before mode access");
+  actual = expected;
+  actual.paths.resize(1);
+  Check(!RestoredTopologyMatches(expected, actual), "missing physical target rejected");
+  expected.paths[0].targetInfo.refreshRate = {144000, 1000};
+  expected.paths[1].targetInfo.refreshRate = {60000, 1000};
+  actual = expected;
+  actual.paths[0].targetInfo.refreshRate = {144, 1};
+  actual.paths[1].targetInfo.refreshRate = {60, 1};
+  Check(RestoredTopologyMatches(expected, actual), "equivalent 144Hz and 60Hz rational refresh rates accepted");
+  actual.paths[0].targetInfo.refreshRate = {60, 1};
+  Check(SameTargets(expected, actual) && !RestoredTopologyMatches(expected, actual),
+      "144Hz primary silently lowered to 60Hz rejected");
+  actual = expected;
+  actual.paths[1].targetInfo.refreshRate = {0, 0};
+  Check(!RestoredTopologyMatches(expected, actual), "missing restored rate cannot confirm saved 60Hz");
+  expected.paths[0].targetInfo.refreshRate = {4000000000u, 3000000000u};
+  actual = expected;
+  actual.paths[0].targetInfo.refreshRate = {4, 3};
+  Check(RestoredTopologyMatches(expected, actual), "refresh comparison uses 64-bit products");
+  expected.paths[0].targetInfo.refreshRate = {0, 0};
+  Check(RestoredTopologyMatches(expected, actual), "unspecified saved refresh permits resolved rate");
+  std::cout << "PASS: restored resolution, position, primary, rotation, refresh and index compatibility\n";
+}
+
 void TestRecoveryFileLifetime() {
   using namespace bao_screen;
   fake_displays = true;
@@ -330,6 +400,17 @@ void TestRecoveryFileLifetime() {
   file.reset(CreateFileW(path, GENERIC_READ | DELETE,
       FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
   Check(file.valid(), "reopen snapshot after changed topology");
+  queried_topology = expected;
+  queried_topology.modes[0].sourceMode.width = 1280;
+  Check(SameTargets(expected, queried_topology) &&
+      CompleteRestore(file.get(), expected, ERROR_SUCCESS) == ERROR_BAD_CONFIGURATION,
+      "same target IDs with wrong resolution do not retire snapshot");
+  file.reset(INVALID_HANDLE_VALUE);
+  Check(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
+      "wrong restored mode preserves snapshot");
+  file.reset(CreateFileW(path, GENERIC_READ | DELETE,
+      FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+  Check(file.valid(), "reopen snapshot after changed mode");
   query_error = ERROR_ACCESS_DENIED;
   Check(CompleteRestore(file.get(), expected, ERROR_SUCCESS) == ERROR_ACCESS_DENIED,
       "final query failure preserves recovery instead of deleting it");
@@ -377,6 +458,7 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (argc != 1) { std::cerr << "Usage: privacy_display_test.exe [--inspect]\n"; return 2; }
   TestPureOperations();
+  TestRestoredTopology();
   TestApplyPersistence();
   TestRecoveryFileLifetime();
   return 0;
