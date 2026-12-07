@@ -22,6 +22,9 @@ struct PrivacyDisplayInfo {
 // state. The idle topology excludes this privacy display, even if it was active
 // before the first privacy connection; the driver remains installed.
 // Both its adapter hardware ID and its MONITOR\\MTT1337 target ID must match.
+// The privacy desktop uses the saved physical primary source dimensions,
+// including portrait layouts. Unsupported sizes fail and roll back; a lower
+// driver mode is never silently accepted.
 //
 // Recovery state is created exclusively (never overwritten) at
 // %SystemRoot%\\System32\\BaoCodeSecureCapture\\privacy-display-state.bin.
@@ -34,7 +37,9 @@ struct PrivacyDisplayInfo {
 // fixed window placement records. Version 1 topology files remain readable.
 // Counts, sizes, checksum and mode indices are
 // validated before restore; native structure-size mismatches are rejected.
-// Successful restore removes the file. Failed restore preserves recovery state.
+// Restore and failed-Begin rollback save the idle display configuration; privacy
+// mode remains temporary. Successful restore rechecks active targets after window
+// restoration before removing the file. Failed restore preserves recovery state.
 // Destruction of an active instance requests a locked restore; a failed locked
 // restore is never followed by an unlocked destructor fallback.
 class PrivacyDisplay {

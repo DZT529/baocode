@@ -1217,6 +1217,10 @@ void BaoScreenPlugin::HandleMethodCall(
     resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
     resp[flutter::EncodableValue("width")] = flutter::EncodableValue(out_w);
     resp[flutter::EncodableValue("height")] = flutter::EncodableValue(out_h);
+    if (ok) {
+      resp[flutter::EncodableValue("displayId")] =
+          flutter::EncodableValue(active_config_.display_id);
+    }
     if (!ok && !err.empty()) {
       resp[flutter::EncodableValue("error")] = flutter::EncodableValue(err);
     }

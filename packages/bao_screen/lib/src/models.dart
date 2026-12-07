@@ -778,12 +778,16 @@ class ScreenCaptureResult {
     required this.ok,
     this.width = 0,
     this.height = 0,
+    this.displayId,
     this.error,
   });
 
   final bool ok;
   final int width;
   final int height;
+
+  /// Actual capture display, when returned by the native implementation.
+  final int? displayId;
   final String? error;
 
   factory ScreenCaptureResult.fromMap(Map<Object?, Object?> map) {
@@ -791,6 +795,7 @@ class ScreenCaptureResult {
       ok: map['ok'] as bool? ?? false,
       width: (map['width'] as num?)?.toInt() ?? 0,
       height: (map['height'] as num?)?.toInt() ?? 0,
+      displayId: (map['displayId'] as num?)?.toInt(),
       error: map['error'] as String?,
     );
   }
@@ -799,6 +804,7 @@ class ScreenCaptureResult {
     'ok': ok,
     'width': width,
     'height': height,
+    if (displayId != null) 'displayId': displayId,
     if (error != null) 'error': error,
   };
 
@@ -808,10 +814,11 @@ class ScreenCaptureResult {
       other.ok == ok &&
       other.width == width &&
       other.height == height &&
+      other.displayId == displayId &&
       other.error == error;
 
   @override
-  int get hashCode => Object.hash(ok, width, height, error);
+  int get hashCode => Object.hash(ok, width, height, displayId, error);
 }
 
 /// Handle returned by native `createViewer` identifying a decoder and its

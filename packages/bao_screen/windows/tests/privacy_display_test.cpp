@@ -1,12 +1,64 @@
 // Build this standalone translation unit (it includes the module so pure
 // serialization/path helpers remain private). Default tests never query/apply
 // displays, toggle drivers, lock Windows, or access the production state file.
+#include <windows.h>
+
+namespace {
+LONG WINAPI TestGetDisplayConfigBufferSizes(UINT32 flags, UINT32* paths, UINT32* modes);
+LONG WINAPI TestQueryDisplayConfig(UINT32 flags, UINT32* path_count,
+    DISPLAYCONFIG_PATH_INFO* paths, UINT32* mode_count,
+    DISPLAYCONFIG_MODE_INFO* modes, DISPLAYCONFIG_TOPOLOGY_ID* topology);
+LONG WINAPI TestSetDisplayConfig(UINT32 path_count, DISPLAYCONFIG_PATH_INFO* paths,
+    UINT32 mode_count, DISPLAYCONFIG_MODE_INFO* modes, UINT32 flags);
+}
+#define GetDisplayConfigBufferSizes TestGetDisplayConfigBufferSizes
+#define QueryDisplayConfig TestQueryDisplayConfig
+#define SetDisplayConfig TestSetDisplayConfig
 #include "../privacy_display.cpp"
+#undef GetDisplayConfigBufferSizes
+#undef QueryDisplayConfig
+#undef SetDisplayConfig
 
 #include <cstdlib>
 #include <iostream>
 
 namespace {
+bool fake_displays = false;
+bao_screen::Snapshot queried_topology;
+LONG query_error = ERROR_SUCCESS;
+UINT32 query_calls = 0;
+std::vector<UINT32> set_flags;
+
+LONG WINAPI TestGetDisplayConfigBufferSizes(UINT32 flags, UINT32* paths, UINT32* modes) {
+  if (!fake_displays) return GetDisplayConfigBufferSizes(flags, paths, modes);
+  if (query_error) return query_error;
+  *paths = static_cast<UINT32>(queried_topology.paths.size());
+  *modes = static_cast<UINT32>(queried_topology.modes.size());
+  return ERROR_SUCCESS;
+}
+
+LONG WINAPI TestQueryDisplayConfig(UINT32 flags, UINT32* path_count,
+    DISPLAYCONFIG_PATH_INFO* paths, UINT32* mode_count,
+    DISPLAYCONFIG_MODE_INFO* modes, DISPLAYCONFIG_TOPOLOGY_ID* topology) {
+  if (!fake_displays)
+    return QueryDisplayConfig(flags, path_count, paths, mode_count, modes, topology);
+  ++query_calls;
+  if (*path_count < queried_topology.paths.size() ||
+      *mode_count < queried_topology.modes.size()) return ERROR_INSUFFICIENT_BUFFER;
+  std::copy(queried_topology.paths.begin(), queried_topology.paths.end(), paths);
+  std::copy(queried_topology.modes.begin(), queried_topology.modes.end(), modes);
+  *path_count = static_cast<UINT32>(queried_topology.paths.size());
+  *mode_count = static_cast<UINT32>(queried_topology.modes.size());
+  return ERROR_SUCCESS;
+}
+
+LONG WINAPI TestSetDisplayConfig(UINT32 path_count, DISPLAYCONFIG_PATH_INFO* paths,
+    UINT32 mode_count, DISPLAYCONFIG_MODE_INFO* modes, UINT32 flags) {
+  if (!fake_displays) return SetDisplayConfig(path_count, paths, mode_count, modes, flags);
+  set_flags.push_back(flags);
+  return ERROR_SUCCESS;
+}
+
 void Check(bool condition, const char* message) {
   if (!condition) { std::cerr << "FAIL: " << message << '\n'; std::exit(1); }
 }
@@ -156,15 +208,60 @@ void TestPureOperations() {
   duplicate.paths.push_back(duplicate.paths.front());
   Check(!ValidSnapshot(duplicate), "reject duplicate target paths");
 
+  PrivacyDesktopSize primary_size;
+  Check(PrimaryDesktopSize(original, &primary_size) == ERROR_SUCCESS &&
+      primary_size.width == 1920 && primary_size.height == 1080,
+      "primary at origin selected beside negative-coordinate secondary");
+  auto different_secondary = original;
+  different_secondary.modes.front().sourceMode.width = 2560;
+  Check(PrimaryDesktopSize(different_secondary, &primary_size) == ERROR_SUCCESS &&
+      primary_size.width == 1920, "first enumerated negative secondary is not primary");
   for (const auto& path : original.paths) {
     Snapshot privacy;
-    Check(MakeOnlyTarget(original, path, &privacy) == ERROR_SUCCESS, "build single target");
-    Check(privacy.paths.size() == 1 && privacy.modes.size() == 2, "physical paths removed");
+    Check(MakeOnlyTarget(path, primary_size, &privacy) == ERROR_SUCCESS, "build single target");
+    Check(privacy.paths.size() == 1 && privacy.modes.size() == 1, "old target timing removed");
     Check(privacy.modes.front().sourceMode.position.x == 0 &&
           privacy.modes.front().sourceMode.position.y == 0, "privacy origin is zero");
-    Check(ValidSnapshot(privacy), "single-target virtual/native indices valid");
+    Check(SourceIndex(privacy.paths.front()) == 0 &&
+        TargetIndex(privacy.paths.front()) == ((path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE)
+            ? DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID : DISPLAYCONFIG_PATH_MODE_IDX_INVALID),
+        "virtual/native target index requests Windows best-mode timing");
+    Check(!privacy.paths.front().targetInfo.refreshRate.Numerator &&
+        !privacy.paths.front().targetInfo.refreshRate.Denominator &&
+        privacy.paths.front().targetInfo.scanLineOrdering ==
+            DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED,
+        "old refresh and scan-line constraints removed");
     Check(SameTarget(path, privacy.paths.front()), "only selected target survives");
   }
+  auto portrait = original;
+  portrait.modes[2].sourceMode.width = 1080;
+  portrait.modes[2].sourceMode.height = 1920;
+  portrait.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+  Check(PrimaryDesktopSize(portrait, &primary_size) == ERROR_SUCCESS &&
+      primary_size.width == 1080 && primary_size.height == 1920,
+      "portrait primary source dimensions retained without a second rotation");
+  auto stale_mtt = original;
+  stale_mtt.modes.front().sourceMode.width = 800;
+  stale_mtt.modes.front().sourceMode.height = 600;
+  Snapshot requested;
+  Check(MakeOnlyTarget(stale_mtt.paths.front(), primary_size, &requested) == ERROR_SUCCESS &&
+      requested.modes.front().sourceMode.width == 1080 &&
+      requested.modes.front().sourceMode.height == 1920 &&
+      requested.paths.front().targetInfo.rotation == DISPLAYCONFIG_ROTATION_IDENTITY,
+      "Mtt stale 800x600 replaced by portrait desktop dimensions");
+  Check(stale_mtt.modes.front().sourceMode.width == 800 &&
+      original.modes[2].sourceMode.height == 1080,
+      "mode request never changes original or available topology");
+  auto resolved = requested;
+  auto resolved_target = original.modes[1];
+  resolved.modes.push_back(resolved_target);
+  resolved.paths.front().targetInfo.targetModeInfoIdx = 1;
+  Check(PrivacySizeMatches(resolved, primary_size), "matching applied desktop accepted");
+  resolved.modes.front().sourceMode.width = 800;
+  resolved.modes.front().sourceMode.height = 600;
+  Check(!PrivacySizeMatches(resolved, primary_size), "silently lowered 800x600 mode rejected");
+  Check(MakeOnlyTarget(stale_mtt.paths.front(), {0, 1080}, &requested) == ERROR_INVALID_DATA,
+        "invalid requested desktop size rejected before apply");
   Check(original.modes.front().sourceMode.position.x == -1920, "source topology unmodified");
   const wchar_t match[] = L"unrelated\0rOoT\\mTtVdD\0\0";
   const wchar_t other[] = L"Root\\GameViewerIddDriver\0Root\\MttVDDFake\0\0";
@@ -190,6 +287,9 @@ void TestPureOperations() {
 
 void TestRecoveryFileLifetime() {
   using namespace bao_screen;
+  fake_displays = true;
+  const Snapshot expected = SyntheticTopology();
+  queried_topology = expected;
   wchar_t directory[MAX_PATH] = {};
   wchar_t path[MAX_PATH] = {};
   Check(GetTempPathW(MAX_PATH, directory) != 0 &&
@@ -202,7 +302,9 @@ void TestRecoveryFileLifetime() {
   DWORD written = 0;
   Check(WriteFile(file.get(), payload, sizeof(payload), &written, nullptr) &&
       written == sizeof(payload), "write pending snapshot fixture");
-  Check(CompleteRestore(file.get(), ERROR_TIMEOUT) == ERROR_TIMEOUT,
+  query_calls = 0;
+  Check(CompleteRestore(file.get(), expected, ERROR_TIMEOUT) == ERROR_TIMEOUT &&
+      query_calls == 0,
       "incomplete window restore reports timeout");
   file.reset(INVALID_HANDLE_VALUE);
   Check(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
@@ -215,12 +317,53 @@ void TestRecoveryFileLifetime() {
   Check(ReadFile(file.get(), readback, sizeof(readback), &read, nullptr) &&
       read == sizeof(payload) && std::memcmp(payload, readback, sizeof(payload)) == 0,
       "retry retains the original snapshot bytes");
-  Check(CompleteRestore(file.get(), ERROR_SUCCESS) == ERROR_SUCCESS,
+  Check(SameTargets(expected, queried_topology), "initial restored targets match");
+  // Model a target change while RestorePrivacyWindows runs, after the first
+  // target verification but before completing recovery.
+  queried_topology.paths.resize(1);
+  query_calls = 0;
+  Check(CompleteRestore(file.get(), expected, ERROR_SUCCESS) == ERROR_BAD_CONFIGURATION &&
+      query_calls == 1, "final query rejects topology changed during window restore");
+  file.reset(INVALID_HANDLE_VALUE);
+  Check(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
+      "changed final topology preserves snapshot");
+  file.reset(CreateFileW(path, GENERIC_READ | DELETE,
+      FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+  Check(file.valid(), "reopen snapshot after changed topology");
+  query_error = ERROR_ACCESS_DENIED;
+  Check(CompleteRestore(file.get(), expected, ERROR_SUCCESS) == ERROR_ACCESS_DENIED,
+      "final query failure preserves recovery instead of deleting it");
+  query_error = ERROR_SUCCESS;
+  queried_topology = expected;
+  query_calls = 0;
+  Check(CompleteRestore(file.get(), expected, ERROR_SUCCESS) == ERROR_SUCCESS &&
+      query_calls == 1,
       "completed window restore retires snapshot");
   file.reset(INVALID_HANDLE_VALUE);
   Check(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
       GetLastError() == ERROR_FILE_NOT_FOUND, "completed snapshot deleted after close");
+  fake_displays = false;
   std::cout << "PASS: failed recovery retains snapshot until successful retry\n";
+}
+
+void TestApplyPersistence() {
+  using namespace bao_screen;
+  fake_displays = true;
+  auto state = SyntheticTopology();
+  for (bool allow_changes : {false, true}) {
+    for (bool save : {false, true}) {
+      set_flags.clear();
+      Check(Apply(&state, allow_changes, save) == ERROR_SUCCESS && set_flags.size() == 2,
+          "apply validates then applies supplied configuration");
+      const UINT32 base = kSetFlags | (allow_changes ? SDC_ALLOW_CHANGES : 0);
+      Check(set_flags[0] == (base | SDC_VALIDATE),
+          "validation never saves configuration");
+      Check(set_flags[1] == (base | SDC_APPLY | (save ? SDC_SAVE_TO_DATABASE : 0)),
+          "recovery persists on apply while privacy remains temporary");
+    }
+  }
+  fake_displays = false;
+  std::cout << "PASS: restore persistence and temporary privacy apply flags\n";
 }
 }  // namespace
 
@@ -234,6 +377,7 @@ int wmain(int argc, wchar_t** argv) {
   }
   if (argc != 1) { std::cerr << "Usage: privacy_display_test.exe [--inspect]\n"; return 2; }
   TestPureOperations();
+  TestApplyPersistence();
   TestRecoveryFileLifetime();
   return 0;
 }

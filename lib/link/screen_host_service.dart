@@ -640,6 +640,15 @@ class ScreenHostService extends ChangeNotifier {
       );
     }
 
+    // Native capture can change the display topology (for example, privacy
+    // mode switches from a physical monitor to its virtual display).
+    final captureDisplays = await host.listDisplays();
+    if (captureDisplays.isNotEmpty) displays = captureDisplays;
+    final activeDisplay = _pickDisplay(
+      displays,
+      capture.displayId ?? selected.id,
+    );
+
     if (_disposed ||
         myGeneration != _generation ||
         channel.isClosed ||
@@ -662,7 +671,9 @@ class ScreenHostService extends ChangeNotifier {
       deviceName: deviceName,
       channel: channel,
       displays: displays,
-      activeDisplay: selected,
+      activeDisplay: activeDisplay,
+      initialWidth: capture.width,
+      initialHeight: capture.height,
       rateController: rateController,
     );
     _activeSession = session;
@@ -678,10 +689,10 @@ class ScreenHostService extends ChangeNotifier {
       'ok': true,
       'codec': 'h264',
       'canControl': session.canControlNow,
-      'activeDisplay': selected.id,
+      'activeDisplay': activeDisplay.id,
       'mode': rateController.mode.name,
-      'width': capture.width > 0 ? capture.width : selected.width,
-      'height': capture.height > 0 ? capture.height : selected.height,
+      'width': capture.width > 0 ? capture.width : activeDisplay.width,
+      'height': capture.height > 0 ? capture.height : activeDisplay.height,
       'displays': [for (final d in displays) d.toJson()],
       'permissions': perms.toJson(),
     };
@@ -918,8 +929,12 @@ class _ActiveScreenSession {
     required this.channel,
     required List<ScreenDisplay> displays,
     required this.activeDisplay,
+    required int initialWidth,
+    required int initialHeight,
     required this.rateController,
-  }) : _displays = List<ScreenDisplay>.of(displays);
+  }) : _displays = List<ScreenDisplay>.of(displays),
+       _lastWidth = initialWidth,
+       _lastHeight = initialHeight;
 
   final ScreenHostService service;
   final BaoScreenHost host;
@@ -937,8 +952,8 @@ class _ActiveScreenSession {
   StreamSubscription<bool>? _localInputSub;
 
   int _seq = 0;
-  int _lastWidth = 0;
-  int _lastHeight = 0;
+  int _lastWidth;
+  int _lastHeight;
   bool _idrRequestedWhileIdle = false;
   bool _localInputActive = false;
   bool _closed = false;
@@ -1151,6 +1166,15 @@ class _ActiveScreenSession {
     );
     if (_closed) return;
     if (res.ok) {
+      final captureDisplays = await host.listDisplays();
+      if (_closed) return;
+      if (captureDisplays.isNotEmpty) {
+        _displays = captureDisplays;
+        activeDisplay = ScreenHostService._pickDisplay(
+          _displays,
+          res.displayId ?? activeDisplay.id,
+        );
+      }
       if (res.width > 0) _lastWidth = res.width;
       if (res.height > 0) _lastHeight = res.height;
     }

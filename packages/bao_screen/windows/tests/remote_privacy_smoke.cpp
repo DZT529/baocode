@@ -37,6 +37,8 @@ struct Options {
   std::filesystem::path output;
   std::wstring fixture_id;
   DWORD fixture_parent = 0;
+  UINT32 expected_width = 0;
+  UINT32 expected_height = 0;
 };
 
 bool ParseOptions(int argc, wchar_t** argv, Options* options) {
@@ -46,6 +48,15 @@ bool ParseOptions(int argc, wchar_t** argv, Options* options) {
     if (arg == L"--output" && options->output.empty() && i + 1 < argc) {
       options->output = argv[++i];
       if (options->output.empty()) return false;
+    } else if (arg == L"--expect-desktop" && !options->expected_width &&
+               i + 2 < argc) {
+      wchar_t* end = nullptr;
+      const unsigned long width = wcstoul(argv[++i], &end, 10);
+      if (!width || width > 16384 || !end || *end) return false;
+      const unsigned long height = wcstoul(argv[++i], &end, 10);
+      if (!height || height > 16384 || !end || *end) return false;
+      options->expected_width = static_cast<UINT32>(width);
+      options->expected_height = static_cast<UINT32>(height);
     } else if (arg == L"--fixture-id" && options->fixture_id.empty() &&
                i + 1 < argc) {
       options->fixture_id = argv[++i];
@@ -1021,6 +1032,16 @@ int Cycle(const Options& options, std::ostream& log) {
         error = "privacy_device_not_enumerated";
         break;
       }
+      log << "privacy_desktop_width=" << display.width
+          << " privacy_desktop_height=" << display.height
+          << " expected_width=" << options.expected_width
+          << " expected_height=" << options.expected_height << std::endl;
+      if (options.expected_width &&
+          (static_cast<UINT32>(display.width) != options.expected_width ||
+           static_cast<UINT32>(display.height) != options.expected_height)) {
+        error = "privacy_desktop_size_mismatch";
+        break;
+      }
       if (!cleanup.client.Start(display, 1280, 720, &error)) break;
       log << "secure_capture_start_ack=1" << std::endl;
       if (!FirstFrame(cleanup.client, log, &error)) break;
@@ -1075,6 +1096,7 @@ int wmain(int argc, wchar_t** argv) {
   if (!ParseOptions(argc, argv, &options)) {
     std::cerr << "Usage: remote_privacy_smoke.exe"
                  " [--cycle | --deny-only | --abandon | --inspect]"
+                 " [--expect-desktop <width> <height>]"
                  " [--output <log-file>]\n";
     return 2;
   }

@@ -48,6 +48,8 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       StreamController<bool>.broadcast();
 
   final List<Map<String, Object?>> startCalls = [];
+  ScreenCaptureResult? captureResult;
+  void Function()? onStartCapture;
   final List<Map<String, Object?>> updateCalls = [];
   int stopCalls = 0;
   final List<Uint8List> injectedInputs = [];
@@ -184,7 +186,9 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       'fps': fps,
       'bitrateKbps': bitrateKbps,
     });
-    return ScreenCaptureResult(ok: true, width: maxWidth, height: maxHeight);
+    onStartCapture?.call();
+    return captureResult ??
+        ScreenCaptureResult(ok: true, width: maxWidth, height: maxHeight);
   }
 
   @override
@@ -484,6 +488,80 @@ void main() {
     expect(statuses.last.status.mode, ScreenMode.control);
     expect(statuses.last.status.activeDisplay, 0);
   });
+
+  for (final actualDisplayId in <int?>[7, null]) {
+    test(
+      'refreshes capture display metadata after native topology changes '
+      '(native displayId: $actualDisplayId)',
+      () async {
+        const privacyDisplay = ScreenDisplay(
+          id: 7,
+          name: 'Privacy Display',
+          width: 1920,
+          height: 1080,
+          primary: true,
+        );
+        final fakeHost = _FakeBaoScreenHost()
+          ..captureResult = ScreenCaptureResult(
+            ok: true,
+            width: 1280,
+            height: 720,
+            displayId: actualDisplayId,
+          );
+        fakeHost.onStartCapture = () {
+          fakeHost.displays = [
+            privacyDisplay,
+            // A native-reported display takes precedence even when the old
+            // requested display remains in the refreshed list.
+            if (actualDisplayId != null) fakeHost.displays.last,
+          ];
+        };
+        final service = ScreenHostService(host: fakeHost)
+          ..configure(allowView: true, allowControl: true);
+        addTearDown(() async {
+          service.dispose();
+          await fakeHost.dispose();
+        });
+
+        final (client, server, _, _) = await _peerPair();
+        addTearDown(() async {
+          await client.close();
+          await server.close();
+        });
+        server.onChannel = (method, params, channel) =>
+            service.handleChannel(server, 'iPhone', params, channel);
+
+        final channel = await client.openChannel(LinkMethods.screenStream, {
+          'mode': 'preview',
+        });
+        expect(fakeHost.startCalls.single['displayId'], 1);
+        expect(channel.handshake['activeDisplay'], 7);
+        expect(channel.handshake['width'], 1280);
+        expect(channel.handshake['height'], 720);
+        expect(
+          (channel.handshake['displays'] as List).first,
+          privacyDisplay.toJson(),
+        );
+        expect(service.activeBanner.value?.displayName, 'Privacy Display');
+
+        final received = <ScreenPacket>[];
+        final sub = channel.incoming.listen(
+          (bytes) => received.add(ScreenProtocol.decode(bytes)),
+        );
+        addTearDown(sub.cancel);
+        await pumpEventQueue();
+        final status = received.whereType<StatusJsonPacket>().single.status;
+        expect(status.activeDisplay, 7);
+        expect(status.displays.first, privacyDisplay);
+        expect(status.stats!.width, 1280);
+        expect(status.stats!.height, 720);
+
+        fakeHost.framesController.add(_frame(idr: true, tsMs: 42));
+        await pumpEventQueue();
+        expect(received.whereType<VideoFramePacket>().single.displayId, 7);
+      },
+    );
+  }
 
   test(
     'blocks input when allowControl=false and injects when allowed',

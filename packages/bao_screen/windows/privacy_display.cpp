@@ -340,59 +340,72 @@ DWORD MakeIdleTopology(Snapshot* state) {
   return ValidSnapshot(*state) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
 }
 
-DWORD MakeOnlyTarget(const Snapshot& available, const DISPLAYCONFIG_PATH_INFO& target,
-                      Snapshot* privacy) {
-  DISPLAYCONFIG_MODE_INFO source = {};
-  const UINT32 source_index = SourceIndex(target);
-  if (IndexIsValid(available, source_index, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-                    target.sourceInfo.adapterId, target.sourceInfo.id)) {
-    source = available.modes[source_index];
-  } else {
-    DISPLAYCONFIG_TARGET_PREFERRED_MODE preferred = {};
-    preferred.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
-    preferred.header.size = sizeof(preferred);
-    preferred.header.adapterId = target.targetInfo.adapterId;
-    preferred.header.id = target.targetInfo.id;
-    const LONG error = DisplayConfigGetDeviceInfo(&preferred.header);
-    if (error != ERROR_SUCCESS) return error;
-    source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-    source.adapterId = target.sourceInfo.adapterId;
-    source.id = target.sourceInfo.id;
-    source.sourceMode.width = preferred.width;
-    source.sourceMode.height = preferred.height;
-    source.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
+struct PrivacyDesktopSize {
+  UINT32 width = 0;
+  UINT32 height = 0;
+};
+
+DWORD PrimaryDesktopSize(const Snapshot& original, PrivacyDesktopSize* size) {
+  if (!size || !ValidSnapshot(original)) return ERROR_INVALID_DATA;
+  for (const auto& path : original.paths) {
+    const auto& source = original.modes[SourceIndex(path)].sourceMode;
+    if (!source.position.x && !source.position.y) {
+      *size = {source.width, source.height};
+      return ERROR_SUCCESS;
+    }
   }
-  if (!source.sourceMode.width || !source.sourceMode.height ||
-      source.sourceMode.width > 16384 || source.sourceMode.height > 16384)
+  return ERROR_NOT_FOUND;
+}
+
+DWORD MakeOnlyTarget(const DISPLAYCONFIG_PATH_INFO& target,
+                      const PrivacyDesktopSize& size, Snapshot* privacy) {
+  if (!size.width || !size.height || size.width > 16384 || size.height > 16384)
     return ERROR_INVALID_DATA;
+  DISPLAYCONFIG_MODE_INFO source = {};
+  source.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+  source.adapterId = target.sourceInfo.adapterId;
+  source.id = target.sourceInfo.id;
+  source.sourceMode.width = size.width;
+  source.sourceMode.height = size.height;
+  source.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
   source.sourceMode.position = {0, 0};
   privacy->modes = {source};
   privacy->paths = {target};
   auto& path = privacy->paths.front();
   path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-  const UINT32 target_index = TargetIndex(target);
-  const bool have_target = IndexIsValid(available, target_index,
-      DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, target.targetInfo.adapterId, target.targetInfo.id);
-  if (have_target) privacy->modes.push_back(available.modes[target_index]);
+  // Supply the required desktop size, leaving target timing unspecified so
+  // SetDisplayConfig resolves it instead of reusing Mtt's stale 800x600 mode.
+  path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+  path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+  path.targetInfo.refreshRate = {0, 0};
+  path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
   if (path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) {
     path.sourceInfo.cloneGroupId = DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID;
     path.sourceInfo.sourceModeInfoIdx = 0;
     path.targetInfo.desktopModeInfoIdx = DISPLAYCONFIG_PATH_DESKTOP_IMAGE_IDX_INVALID;
-    path.targetInfo.targetModeInfoIdx = have_target ? 1 : DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;
+    path.targetInfo.targetModeInfoIdx = DISPLAYCONFIG_PATH_TARGET_MODE_IDX_INVALID;
   } else {
     path.sourceInfo.modeInfoIdx = 0;
-    path.targetInfo.modeInfoIdx = have_target ? 1 : DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
   }
   return ERROR_SUCCESS;
 }
 
-DWORD Apply(Snapshot* state, bool allow_changes) {
+bool PrivacySizeMatches(const Snapshot& current, const PrivacyDesktopSize& size) {
+  if (current.paths.size() != 1 || !ValidSnapshot(current)) return false;
+  const auto& source = current.modes[SourceIndex(current.paths.front())].sourceMode;
+  return source.width == size.width && source.height == size.height &&
+         !source.position.x && !source.position.y;
+}
+
+DWORD Apply(Snapshot* state, bool allow_changes, bool save_to_database) {
   const UINT32 flags = kSetFlags | (allow_changes ? SDC_ALLOW_CHANGES : 0);
   LONG error = SetDisplayConfig(static_cast<UINT32>(state->paths.size()), state->paths.data(),
       static_cast<UINT32>(state->modes.size()), state->modes.data(), flags | SDC_VALIDATE);
   if (error != ERROR_SUCCESS) return error;
   return SetDisplayConfig(static_cast<UINT32>(state->paths.size()), state->paths.data(),
-      static_cast<UINT32>(state->modes.size()), state->modes.data(), flags | SDC_APPLY);
+      static_cast<UINT32>(state->modes.size()), state->modes.data(),
+      flags | SDC_APPLY | (save_to_database ? SDC_SAVE_TO_DATABASE : 0));
 }
 
 bool SameTargets(const Snapshot& expected, const Snapshot& actual) {
@@ -490,14 +503,21 @@ DWORD DeleteState(HANDLE file) {
       ? ERROR_SUCCESS : LastError();
 }
 
-DWORD CompleteRestore(HANDLE file, DWORD window_error) {
-  // Physical displays are already restored. Retain the original placements
-  // so a bounded recovery retry can finish windows that did not respond.
+DWORD CompleteRestore(HANDLE file, const Snapshot& expected, DWORD window_error) {
+  // Retain the original placements until both windows and the final active
+  // targets have been verified, including changes during window restoration.
   if (window_error) {
     ReportRecoveryError(L"windows", window_error);
     return window_error;
   }
-  const DWORD error = DeleteState(file);
+  Snapshot current;
+  DWORD error = Query(kQueryFlags, &current);
+  if (error) { ReportRecoveryError(L"final-query", error); return error; }
+  if (!SameTargets(expected, current)) {
+    ReportRecoveryError(L"final-targets", ERROR_BAD_CONFIGURATION);
+    return ERROR_BAD_CONFIGURATION;
+  }
+  error = DeleteState(file);
   if (error) ReportRecoveryError(L"delete", error);
   return error;
 }
@@ -625,22 +645,15 @@ DWORD EnsureLocked() {
     return result;
   };
   if (locked() && SecureInputDesktop()) return ERROR_SUCCESS;
-  bool lock_called = false;
-  BOOL lock_ok = FALSE;
-  DWORD lock_error = ERROR_SUCCESS;
-  if (!locked()) {
-    lock_called = true;
-    lock_ok = LockWorkStation();
-    if (!lock_ok) {
-      lock_error = LastError(ERROR_ACCESS_DENIED);
-      return lock_error;
-    }
-  }
+  // WTS can still report LOCK while the active input desktop is Default.
+  // Request the lock whenever the combined confirmation above is incomplete.
+  const BOOL lock_ok = LockWorkStation();
+  if (!lock_ok) return LastError(ERROR_ACCESS_DENIED);
   for (int i = 0; i < 100; ++i) {
     if (locked() && SecureInputDesktop()) return ERROR_SUCCESS;
     Sleep(50);
   }
-  ReportLockTimeout(session, lock_called, lock_ok, lock_error);
+  ReportLockTimeout(session, true, lock_ok, ERROR_SUCCESS);
   return ERROR_TIMEOUT;
 }
 
@@ -719,8 +732,8 @@ DWORD RestoreOnDesktop(bool lock_session) {
       return ERROR_ACCESS_DENIED;
     }
   }
-  error = Apply(&original, false);
-  if (error == ERROR_BAD_CONFIGURATION) error = Apply(&original, true);
+  error = Apply(&original, false, true);
+  if (error == ERROR_BAD_CONFIGURATION) error = Apply(&original, true, true);
   if (error != ERROR_SUCCESS) { ReportRecoveryError(L"apply", error); return error; }
   Snapshot restored;
   error = Query(kQueryFlags, &restored);
@@ -737,7 +750,7 @@ DWORD RestoreOnDesktop(bool lock_session) {
         window_error, windows.restored, windows.moved_new, windows.failed);
     OutputDebugStringW(message);
   }
-  return CompleteRestore(file.get(), window_error);
+  return CompleteRestore(file.get(), original, window_error);
 }
 
 std::string JsonString(const std::wstring& value) {
@@ -773,6 +786,9 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
     if (!ValidSnapshot(original)) return ERROR_INVALID_DATA;
     error = MakeIdleTopology(&original);
     if (error != ERROR_SUCCESS) return error;
+    PrivacyDesktopSize size;
+    error = PrimaryDesktopSize(original, &size);
+    if (error != ERROR_SUCCESS) return error;
     error = SnapshotPrivacyWindows(&original.windows);
     if (error != ERROR_SUCCESS) return error;
     // Persist both the local topology and window positions before enabling a
@@ -793,12 +809,16 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
     }
     if (error == ERROR_SUCCESS && !selected) error = ERROR_NOT_FOUND;
     Snapshot privacy;
-    if (error == ERROR_SUCCESS) error = MakeOnlyTarget(available, *selected, &privacy);
-    if (error == ERROR_SUCCESS) error = Apply(&privacy, true);
+    if (error == ERROR_SUCCESS) error = MakeOnlyTarget(*selected, size, &privacy);
+    // Missing target timing is resolved by best-mode logic. Do not permit that
+    // logic to silently lower the explicitly supplied source dimensions.
+    if (error == ERROR_SUCCESS) error = Apply(&privacy, false, false);
     Snapshot current;
     if (error == ERROR_SUCCESS) error = Query(kQueryFlags, &current);
     if (error == ERROR_SUCCESS && !SameTargets(privacy, current)) error = ERROR_BAD_CONFIGURATION;
     if (error == ERROR_SUCCESS && !ValidSnapshot(current)) error = ERROR_INVALID_DATA;
+    if (error == ERROR_SUCCESS && !PrivacySizeMatches(current, size))
+      error = ERROR_BAD_CONFIGURATION;
     if (error == ERROR_SUCCESS) {
       const auto& path = current.paths.front();
       const auto& mode = current.modes[SourceIndex(path)].sourceMode;
@@ -819,15 +839,15 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
       }
     }
     const DWORD original_error = error;
-    DWORD rollback = Apply(&original, false);
-    if (rollback == ERROR_BAD_CONFIGURATION) rollback = Apply(&original, true);
+    DWORD rollback = Apply(&original, false, true);
+    if (rollback == ERROR_BAD_CONFIGURATION) rollback = Apply(&original, true, true);
     if (rollback == ERROR_SUCCESS) {
       Snapshot verified;
       rollback = Query(kQueryFlags, &verified);
       if (rollback == ERROR_SUCCESS && SameTargets(original, verified)) {
         PrivacyWindowRestoreSummary windows;
         const DWORD window_error = RestorePrivacyWindows(original.windows, &windows);
-        const DWORD complete_error = CompleteRestore(file.get(), window_error);
+        const DWORD complete_error = CompleteRestore(file.get(), original, window_error);
         if (complete_error) ReportRecoveryError(L"rollback-complete", complete_error);
       }
     }
