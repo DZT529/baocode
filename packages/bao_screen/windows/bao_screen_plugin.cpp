@@ -797,6 +797,7 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
     capture_running_.store(false);
     return true;
   };
+  bool secure_start_seen = false;
   bool force_gdi = target_display.use_gdi;
   int consecutive_dxgi_failures = 0;
   int64_t last_ts_ms = -1;
@@ -818,6 +819,14 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
     }
     const bool secure_mode = secure_capture.Start(
         target_display, cfg.max_width, cfg.max_height, &err);
+    if (secure_mode && !secure_start_seen) {
+      // Starting the SYSTEM-side worker and opening both named pipes can take
+      // several seconds during the Winlogon transition. Start the bounded
+      // frame watchdog after that setup succeeds, while keeping the one-shot
+      // session deadline so repeated failed starts cannot extend it forever.
+      last_secure_frame_tp = std::chrono::steady_clock::now();
+      secure_start_seen = true;
+    }
     {
       std::lock_guard<std::mutex> lock(secure_input_mutex_);
       secure_input_client_ = secure_mode ? secure : nullptr;

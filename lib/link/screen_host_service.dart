@@ -1243,7 +1243,11 @@ class ScreenHostService extends ChangeNotifier {
 
 class _ActiveScreenSession {
   static const _initialIdrRetryInterval = Duration(milliseconds: 250);
-  static const _maxInitialIdrRetries = 12;
+  // Windows privacy capture may still be bringing up the SYSTEM worker and
+  // waiting for the first secure-desktop frame after startCapture returns.
+  // Keep this watchdog longer than the native five-second prefetch window,
+  // while still closing a genuinely stalled stream so the phone can reconnect.
+  static const _maxInitialIdrRetries = 32;
 
   _ActiveScreenSession({
     required this.service,

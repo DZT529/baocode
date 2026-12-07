@@ -578,6 +578,57 @@ void main() {
     expect(fakeHost.updateCalls.length, acknowledgedCallCount);
   });
 
+  test('keeps a slow secure-desktop startup alive past the old watchdog window', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    fakeHost.updateCallback = (call) async {
+      if (call['forceIdr'] == true && fakeHost.updateCalls.length == 1) {
+        fakeHost.framesController.add(_frame(idr: true, tsMs: 11));
+      }
+      return true;
+    };
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final received = <ScreenPacket>[];
+    final sub = channel.incoming.listen(
+      (bytes) => received.add(ScreenProtocol.decode(bytes)),
+    );
+    addTearDown(sub.cancel);
+    await pumpEventQueue();
+
+    // A secure desktop can legitimately need more than the previous ~3.25s
+    // retry window before the phone finishes decoding and acknowledges IDR.
+    await Future<void>.delayed(const Duration(milliseconds: 3500));
+    expect(channel.isClosed, isFalse);
+    final firstFrame = received.whereType<VideoFramePacket>().single;
+    await channel.sendRaw(
+      ScreenProtocol.encode(
+        FrameAckPacket(lastDecodedSeq: firstFrame.seq, clientTsMs: 300),
+      ),
+    );
+    await pumpEventQueue();
+    // Let a retry already in flight at ACK time drain before checking that the
+    // periodic watchdog itself stopped.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final acknowledgedCallCount = fakeHost.updateCalls.length;
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fakeHost.updateCalls.length, acknowledgedCallCount);
+  });
+
   test('closes when an initial IDR retry cannot update capture', () async {
     final fakeHost = _FakeBaoScreenHost();
     fakeHost.updateCallback = (_) async => fakeHost.updateCalls.length == 1;
@@ -630,10 +681,10 @@ void main() {
     final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
     addTearDown(sub.cancel);
 
-    await channel.done.timeout(const Duration(seconds: 5));
+    await channel.done.timeout(const Duration(seconds: 10));
     await service.stopAll();
     await pumpEventQueue();
-    expect(fakeHost.updateCalls.length, greaterThanOrEqualTo(12));
+    expect(fakeHost.updateCalls.length, greaterThanOrEqualTo(32));
     expect(fakeHost.stopCalls, 1);
     expect(service.isActive, isFalse);
   });
