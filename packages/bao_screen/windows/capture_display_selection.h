@@ -39,6 +39,30 @@ inline const WinDisplayInfo* SelectCaptureDisplay(
   return displays.empty() ? nullptr : &displays.front();
 }
 
+inline const WinDisplayInfo* SelectInputDisplay(
+    const std::vector<WinDisplayInfo>& displays, int32_t requested_display_id,
+    bool map_to_single_secure_display = false) {
+  // The secure input worker is bound to one named desktop output, while wire
+  // IDs come from the host's ordinary display enumeration. Map that endpoint's
+  // remote ID to its sole authorized output without relaxing normal sessions.
+  if (map_to_single_secure_display && displays.size() == 1) {
+    return &displays.front();
+  }
+  if (requested_display_id != 0) {
+    for (const auto& display : displays) {
+      if (display.id == requested_display_id) return &display;
+    }
+    return nullptr;
+  }
+  for (const auto& display : displays) {
+    if (display.active) return &display;
+  }
+  for (const auto& display : displays) {
+    if (display.primary) return &display;
+  }
+  return displays.empty() ? nullptr : &displays.front();
+}
+
 }  // namespace bao_screen
 
 #endif  // BAO_SCREEN_WINDOWS_CAPTURE_DISPLAY_SELECTION_H_

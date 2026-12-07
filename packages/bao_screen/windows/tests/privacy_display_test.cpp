@@ -2,6 +2,8 @@
 // serialization/path helpers remain private). Default tests never query/apply
 // displays, toggle drivers, lock Windows, or access the production state file.
 #include <windows.h>
+#include <wtsapi32.h>
+#include "../privacy_windows.h"
 
 namespace {
 LONG WINAPI TestGetDisplayConfigBufferSizes(UINT32 flags, UINT32* paths, UINT32* modes);
@@ -10,17 +12,49 @@ LONG WINAPI TestQueryDisplayConfig(UINT32 flags, UINT32* path_count,
     DISPLAYCONFIG_MODE_INFO* modes, DISPLAYCONFIG_TOPOLOGY_ID* topology);
 LONG WINAPI TestSetDisplayConfig(UINT32 path_count, DISPLAYCONFIG_PATH_INFO* paths,
     UINT32 mode_count, DISPLAYCONFIG_MODE_INFO* modes, UINT32 flags);
-BOOL WINAPI TestLockWorkStation();
+HANDLE WINAPI TestRegisterEventSourceW(LPCWSTR server, LPCWSTR source);
+DWORD WINAPI TestWTSGetActiveConsoleSessionId();
+BOOL WINAPI TestWTSQueryUserToken(ULONG session, PHANDLE token);
+BOOL WINAPI TestWTSQuerySessionInformationW(HANDLE server, DWORD session,
+    WTS_INFO_CLASS kind, LPWSTR* buffer, DWORD* bytes);
+void WINAPI TestWTSFreeMemory(PVOID memory);
+HDESK WINAPI TestOpenInputDesktop(DWORD flags, BOOL inherit, ACCESS_MASK access);
+BOOL WINAPI TestSetThreadDesktop(HDESK desktop);
+BOOL WINAPI TestCloseDesktop(HDESK desktop);
+BOOL WINAPI TestGetUserObjectInformationW(HANDLE object, int index,
+    PVOID info, DWORD length, LPDWORD needed);
+}
+namespace bao_screen {
+DWORD TestRestorePrivacyWindows(const std::vector<WindowPlacementRecord>& original,
+                               PrivacyWindowRestoreSummary* summary);
 }
 #define GetDisplayConfigBufferSizes TestGetDisplayConfigBufferSizes
 #define QueryDisplayConfig TestQueryDisplayConfig
 #define SetDisplayConfig TestSetDisplayConfig
-#define LockWorkStation TestLockWorkStation
+#define RegisterEventSourceW TestRegisterEventSourceW
+#define WTSGetActiveConsoleSessionId TestWTSGetActiveConsoleSessionId
+#define WTSQueryUserToken TestWTSQueryUserToken
+#define WTSQuerySessionInformationW TestWTSQuerySessionInformationW
+#define WTSFreeMemory TestWTSFreeMemory
+#define OpenInputDesktop TestOpenInputDesktop
+#define SetThreadDesktop TestSetThreadDesktop
+#define CloseDesktop TestCloseDesktop
+#define GetUserObjectInformationW TestGetUserObjectInformationW
+#define RestorePrivacyWindows TestRestorePrivacyWindows
 #include "../privacy_display.cpp"
 #undef GetDisplayConfigBufferSizes
 #undef QueryDisplayConfig
 #undef SetDisplayConfig
-#undef LockWorkStation
+#undef RegisterEventSourceW
+#undef WTSGetActiveConsoleSessionId
+#undef WTSQueryUserToken
+#undef WTSQuerySessionInformationW
+#undef WTSFreeMemory
+#undef OpenInputDesktop
+#undef SetThreadDesktop
+#undef CloseDesktop
+#undef GetUserObjectInformationW
+#undef RestorePrivacyWindows
 
 #include <cstdlib>
 #include <iostream>
@@ -36,11 +70,87 @@ UINT32 query_calls = 0;
 UINT32 database_query_calls = 0;
 UINT32 lock_calls = 0;
 std::vector<UINT32> set_flags;
+bool fake_locking = false;
+bool fake_locked = true;
+bool fake_secure_desktop = true;
+bool fake_bind_ok = true;
+bool change_desktop_on_bind = false;
+UINT32 bind_calls = 0;
+UINT32 event_registrations = 0;
+int desktop_tag = 0;
+WTSINFOEXW fake_session_info = {};
+bool fake_window_restore = false;
+std::vector<DWORD> window_results;
+size_t window_calls = 0;
 
-BOOL WINAPI TestLockWorkStation() {
+HANDLE WINAPI TestRegisterEventSourceW(LPCWSTR, LPCWSTR) {
+  ++event_registrations;
+  // Injected failures must never be written as live BaoCodePrivacy events.
+  return nullptr;
+}
+
+DWORD WINAPI TestWTSGetActiveConsoleSessionId() {
+  return fake_locking ? 7 : WTSGetActiveConsoleSessionId();
+}
+
+BOOL WINAPI TestWTSQueryUserToken(ULONG, PHANDLE) {
   ++lock_calls;
+  // Default unit tests must never create an interactive lock child.
   SetLastError(ERROR_ACCESS_DENIED);
   return FALSE;
+}
+
+BOOL WINAPI TestWTSQuerySessionInformationW(HANDLE server, DWORD session,
+    WTS_INFO_CLASS kind, LPWSTR* buffer, DWORD* bytes) {
+  if (!fake_locking)
+    return WTSQuerySessionInformationW(server, session, kind, buffer, bytes);
+  if (session != 7 || kind != WTSSessionInfoEx) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return FALSE;
+  }
+  fake_session_info = {};
+  fake_session_info.Level = 1;
+  fake_session_info.Data.WTSInfoExLevel1.SessionFlags = fake_locked
+      ? WTS_SESSIONSTATE_LOCK : WTS_SESSIONSTATE_UNLOCK;
+  *buffer = reinterpret_cast<LPWSTR>(&fake_session_info);
+  *bytes = sizeof(fake_session_info);
+  return TRUE;
+}
+
+void WINAPI TestWTSFreeMemory(PVOID memory) {
+  if (memory != &fake_session_info) WTSFreeMemory(memory);
+}
+
+HDESK WINAPI TestOpenInputDesktop(DWORD flags, BOOL inherit, ACCESS_MASK access) {
+  return fake_locking ? reinterpret_cast<HDESK>(&desktop_tag)
+      : OpenInputDesktop(flags, inherit, access);
+}
+
+BOOL WINAPI TestSetThreadDesktop(HDESK desktop) {
+  if (desktop != reinterpret_cast<HDESK>(&desktop_tag)) return SetThreadDesktop(desktop);
+  ++bind_calls;
+  if (change_desktop_on_bind) fake_secure_desktop = false;
+  if (!fake_bind_ok) SetLastError(ERROR_ACCESS_DENIED);
+  return fake_bind_ok ? TRUE : FALSE;
+}
+
+BOOL WINAPI TestCloseDesktop(HDESK desktop) {
+  return desktop == reinterpret_cast<HDESK>(&desktop_tag) ? TRUE : CloseDesktop(desktop);
+}
+
+BOOL WINAPI TestGetUserObjectInformationW(HANDLE object, int index,
+    PVOID info, DWORD length, LPDWORD needed) {
+  if (object != reinterpret_cast<HANDLE>(&desktop_tag))
+    return GetUserObjectInformationW(object, index, info, length, needed);
+  const wchar_t* name = fake_secure_desktop ? L"Winlogon" : L"Default";
+  const DWORD bytes = static_cast<DWORD>((wcslen(name) + 1) * sizeof(wchar_t));
+  if (needed) *needed = bytes;
+  if (index != UOI_NAME || !info || length < bytes) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return FALSE;
+  }
+  std::memcpy(info, name, bytes);
+  return TRUE;
 }
 
 LONG WINAPI TestGetDisplayConfigBufferSizes(UINT32 flags, UINT32* paths, UINT32* modes) {
@@ -146,6 +256,7 @@ std::vector<BYTE> LegacySnapshot(const bao_screen::Snapshot& state) {
   std::memcpy(header.magic, "BAOPRIV1", 8);
   header.version = 1;
   header.header_size = kLegacyHeaderSize;
+  header.reserved = 0;
   header.checksum = 0;
   std::vector<BYTE> bytes(kLegacyHeaderSize + header.payload_bytes);
   std::memcpy(bytes.data(), &header, kLegacyHeaderSize);
@@ -160,6 +271,7 @@ std::vector<BYTE> LegacySnapshot(const bao_screen::Snapshot& state) {
 void TestPureOperations() {
   using namespace bao_screen;
   Snapshot original = SyntheticTopology();
+  original.owns_vdd = true;
   WindowPlacementRecord window = {};
   window.window = 0x1234;
   window.process_id = 42;
@@ -175,6 +287,7 @@ void TestPureOperations() {
   Check(EncodeSnapshot(original, 42, &bytes) == ERROR_SUCCESS, "encode snapshot");
   Snapshot decoded;
   Check(DecodeSnapshot(bytes, &decoded) == ERROR_SUCCESS, "decode snapshot");
+  Check(decoded.owns_vdd, "v2 ownership flag round-trips");
   Check(SameTargets(original, decoded), "round-trip target identities");
   Check(std::memcmp(original.paths.data(), decoded.paths.data(),
       original.paths.size() * sizeof(DISPLAYCONFIG_PATH_INFO)) == 0, "round-trip paths byte exact");
@@ -184,7 +297,8 @@ void TestPureOperations() {
       &decoded.windows.front(), sizeof(window)) == 0, "v2 window placement round-trip exact");
   auto legacy = LegacySnapshot(original);
   Check(DecodeSnapshot(legacy, &decoded) == ERROR_SUCCESS && decoded.windows.empty() &&
-      SameTargets(original, decoded), "read legacy v1 topology without windows");
+      SameTargets(original, decoded) && !decoded.owns_vdd,
+      "read legacy v1 topology without windows or VDD ownership");
   legacy.back() ^= 1;
   Check(DecodeSnapshot(legacy, &decoded) == ERROR_INVALID_DATA, "legacy checksum checked");
 
@@ -204,6 +318,12 @@ void TestPureOperations() {
   ++header->mode_size;
   RepairChecksum(&bad);
   Check(DecodeSnapshot(bad, &decoded) == ERROR_INVALID_DATA, "reject incompatible native layout");
+  bad = bytes;
+  header = reinterpret_cast<SnapshotHeader*>(bad.data());
+  header->reserved = kSnapshotOwnsVdd | 2u;
+  RepairChecksum(&bad);
+  Check(DecodeSnapshot(bad, &decoded) == ERROR_INVALID_DATA,
+      "reject unknown v2 snapshot flags");
   bad = bytes;
   header = reinterpret_cast<SnapshotHeader*>(bad.data());
   header->window_count = kMaxPrivacyWindows + 1;
@@ -347,9 +467,19 @@ void TestRestoredTopology() {
   actual = expected;
   actual.paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
   wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.modes[0].sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_16BPP;
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.paths[0].targetInfo.scaling = DISPLAYCONFIG_SCALING_STRETCHED;
+  wrong_layouts.push_back(actual);
+  actual = expected;
+  actual.paths[1].targetInfo.scanLineOrdering =
+      DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+  wrong_layouts.push_back(actual);
   for (const auto& wrong : wrong_layouts) {
     Check(SameTargets(expected, wrong) && !RestoredTopologyMatches(expected, wrong),
-        "same target IDs cannot hide wrong resolution, position, primary or rotation");
+        "same target IDs cannot hide wrong resolution, pixel format, position, primary, rotation, scaling or scan-line ordering");
   }
   actual = expected;
   actual.paths[0].sourceInfo.sourceModeInfoIdx = 100;
@@ -375,7 +505,7 @@ void TestRestoredTopology() {
   Check(RestoredTopologyMatches(expected, actual), "refresh comparison uses 64-bit products");
   expected.paths[0].targetInfo.refreshRate = {0, 0};
   Check(RestoredTopologyMatches(expected, actual), "unspecified saved refresh permits resolved rate");
-  std::cout << "PASS: restored resolution, position, primary, rotation, refresh and index compatibility\n";
+  std::cout << "PASS: restored resolution, pixel format, position, primary, rotation, scaling, scan-line ordering, refresh and index compatibility\n";
 }
 
 void TestAlreadyRestoredTopology() {
@@ -439,6 +569,42 @@ void TestRecoveryFileLifetime() {
   using namespace bao_screen;
   fake_displays = true;
   const Snapshot expected = SyntheticTopology();
+  wchar_t ownership_path[MAX_PATH] = {};
+  wchar_t ownership_dir[MAX_PATH] = {};
+  Check(GetTempPathW(MAX_PATH, ownership_dir) != 0 &&
+      GetTempFileNameW(ownership_dir, L"bpo", 0, ownership_path) != 0,
+      "temporary ownership snapshot fixture");
+  Handle ownership_file(CreateFileW(ownership_path, GENERIC_READ | GENERIC_WRITE |
+      DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_TEMPORARY, nullptr));
+  Check(ownership_file.valid(), "open ownership snapshot fixture");
+  Snapshot owned_snapshot = expected;
+  owned_snapshot.owns_vdd = true;
+  std::vector<BYTE> ownership_bytes;
+  Check(EncodeSnapshot(owned_snapshot, 42, &ownership_bytes) == ERROR_SUCCESS,
+      "encode owned recovery snapshot");
+  DWORD ownership_written = 0;
+  Check(WriteFile(ownership_file.get(), ownership_bytes.data(),
+      static_cast<DWORD>(ownership_bytes.size()), &ownership_written, nullptr) &&
+      ownership_written == ownership_bytes.size(), "write owned recovery snapshot");
+  Snapshot external_snapshot = expected;
+  Check(RewriteStateOwnership(ownership_file.get(), external_snapshot) == ERROR_SUCCESS,
+      "rewrite recovery ownership after an external VDD enable");
+  LARGE_INTEGER ownership_origin = {};
+  Check(SetFilePointerEx(ownership_file.get(), ownership_origin, nullptr, FILE_BEGIN),
+      "rewind rewritten ownership snapshot");
+  std::vector<BYTE> rewritten_bytes(ownership_bytes.size());
+  DWORD ownership_read = 0;
+  Check(ReadFile(ownership_file.get(), rewritten_bytes.data(),
+      static_cast<DWORD>(rewritten_bytes.size()), &ownership_read, nullptr) &&
+      ownership_read == rewritten_bytes.size(), "read rewritten ownership snapshot");
+  Snapshot rewritten_snapshot;
+  Check(DecodeSnapshot(rewritten_bytes, &rewritten_snapshot) == ERROR_SUCCESS &&
+      !rewritten_snapshot.owns_vdd && SameTargets(expected, rewritten_snapshot),
+      "rewritten snapshot keeps topology and clears BaoCode ownership");
+  ownership_file.reset(INVALID_HANDLE_VALUE);
+  Check(DeleteFileW(ownership_path), "delete ownership snapshot fixture");
+
   queried_topology = expected;
   wchar_t directory[MAX_PATH] = {};
   wchar_t path[MAX_PATH] = {};
@@ -462,6 +628,9 @@ void TestRecoveryFileLifetime() {
   file.reset(CreateFileW(path, GENERIC_READ | DELETE,
       FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
   Check(file.valid(), "reopen retained snapshot fixture");
+  Check(CompleteRestore(file.get(), expected, ERROR_NOT_SUPPORTED) == ERROR_NOT_SUPPORTED &&
+      query_calls == 0 && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
+      "unsupported maximized-window recovery also retains the snapshot");
   BYTE readback[sizeof(payload)] = {};
   DWORD read = 0;
   Check(ReadFile(file.get(), readback, sizeof(readback), &read, nullptr) &&
@@ -525,6 +694,61 @@ void TestRecoveryFileLifetime() {
   std::cout << "PASS: failed recovery retains snapshot until successful retry\n";
 }
 
+void TestSecureWindowRestoreRetry() {
+  using namespace bao_screen;
+  fake_locking = fake_window_restore = true;
+  std::vector<HDESK> desktops;
+  g_open_desktops = &desktops;
+  const std::vector<WindowPlacementRecord> original;
+  PrivacyWindowRestoreSummary summary;
+  auto run = [&](std::vector<DWORD> results, bool lock_session) {
+    window_results = std::move(results);
+    window_calls = bind_calls = lock_calls = 0;
+    return RestoreWindowsOnDesktop(original, lock_session, &summary);
+  };
+  Check(run({ERROR_TIMEOUT}, true) == ERROR_TIMEOUT && window_calls == 1 &&
+      bind_calls == 0 && lock_calls == 0,
+      "ordinary window failure does not request a lock or retry");
+  Check(run({ERROR_NOT_SUPPORTED}, false) == ERROR_NOT_SUPPORTED && window_calls == 1 &&
+      bind_calls == 0 && lock_calls == 0,
+      "window recovery respects an explicit no-lock request");
+  Check(run({ERROR_NOT_SUPPORTED, ERROR_SUCCESS}, true) == ERROR_SUCCESS &&
+      window_calls == 2 && bind_calls == 1 && lock_calls == 0,
+      "already locked Winlogon binds and retries maximized windows once");
+  Check(run({ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED}, true) == ERROR_NOT_SUPPORTED &&
+      window_calls == 2 && bind_calls == 1,
+      "a repeated unsupported error is returned without a third window attempt");
+  Check(run({ERROR_NOT_SUPPORTED, ERROR_TIMEOUT}, true) == ERROR_TIMEOUT &&
+      window_calls == 2 && bind_calls == 1,
+      "the retry preserves its actual window failure");
+  fake_secure_desktop = false;
+  Check(run({ERROR_NOT_SUPPORTED}, true) == ERROR_ACCESS_DENIED &&
+      window_calls == 1 && bind_calls == 0 && lock_calls == 1,
+      "WTS LOCK on Default still requests the interactive user lock");
+  fake_secure_desktop = true;
+  fake_locked = false;
+  Check(run({ERROR_NOT_SUPPORTED}, true) == ERROR_ACCESS_DENIED &&
+      window_calls == 1 && bind_calls == 0 && lock_calls == 1,
+      "Winlogon without WTS LOCK cannot confirm a secure lock");
+  fake_locked = true;
+  fake_bind_ok = false;
+  Check(run({ERROR_NOT_SUPPORTED}, true) == ERROR_ACCESS_DENIED &&
+      window_calls == 1 && bind_calls == 1,
+      "failed input desktop binding prevents a window retry");
+  fake_bind_ok = true;
+  change_desktop_on_bind = true;
+  Check(run({ERROR_NOT_SUPPORTED}, true) == ERROR_ACCESS_DENIED &&
+      window_calls == 1 && bind_calls == 1,
+      "desktop changing to Default during binding prevents activation");
+  change_desktop_on_bind = false;
+  fake_secure_desktop = true;
+  for (HDESK desktop : desktops) Check(TestCloseDesktop(desktop), "close fake desktop");
+  g_open_desktops = nullptr;
+  fake_locking = fake_window_restore = false;
+  Check(event_registrations != 0, "injected diagnostic events use the test sink");
+  std::cout << "PASS: secure maximized-window recovery retries once and preserves lock/desktop errors\n";
+}
+
 void TestApplyPersistence() {
   using namespace bao_screen;
   fake_displays = true;
@@ -546,6 +770,18 @@ void TestApplyPersistence() {
 }
 }  // namespace
 
+namespace bao_screen {
+DWORD TestRestorePrivacyWindows(const std::vector<WindowPlacementRecord>& original,
+                               PrivacyWindowRestoreSummary* summary) {
+  if (!fake_window_restore) return RestorePrivacyWindows(original, summary);
+  Check(window_calls < window_results.size(), "window recovery exceeded the planned attempts");
+  const DWORD error = window_results[window_calls++];
+  *summary = {};
+  summary->failed = error ? 1 : 0;
+  return error;
+}
+}  // namespace bao_screen
+
 int wmain(int argc, wchar_t** argv) {
   if (argc == 2 && std::wstring(argv[1]) == L"--inspect") {
     std::string json;
@@ -559,6 +795,7 @@ int wmain(int argc, wchar_t** argv) {
   TestRestoredTopology();
   TestApplyPersistence();
   TestAlreadyRestoredTopology();
+  TestSecureWindowRestoreRetry();
   TestRecoveryFileLifetime();
   return 0;
 }

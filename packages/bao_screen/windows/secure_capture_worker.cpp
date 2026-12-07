@@ -278,6 +278,50 @@ DWORD ValidateWorker(DWORD session) {
   return ConsoleSession(session);
 }
 
+DWORD RunUserSessionLock(int argc, wchar_t* argv[]) {
+  DWORD session = 0;
+  if (argc != 3 || !Number(argv[2], MAXDWORD - 1, &session) || !session)
+    return ERROR_INVALID_PARAMETER;
+  HANDLE raw_token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token))
+    return LastErrorOr(ERROR_ACCESS_DENIED);
+  Handle token(raw_token);
+  std::vector<BYTE> user;
+  DWORD error = TokenBuffer(token.get(), TokenUser, &user);
+  if (error) return error;
+  if (IsWellKnownSid(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid,
+                     WinLocalSystemSid)) return ERROR_ACCESS_DENIED;
+  TOKEN_TYPE type = TokenImpersonation;
+  DWORD token_session = MAXDWORD, process_session = MAXDWORD;
+  error = TokenValue(token.get(), TokenType, &type);
+  if (error) return error;
+  error = TokenValue(token.get(), TokenSessionId, &token_session);
+  if (error) return error;
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &process_session))
+    return LastErrorOr(ERROR_ACCESS_DENIED);
+  if (type != TokenPrimary || token_session != session ||
+      process_session != session) return ERROR_ACCESS_DENIED;
+  HANDLE raw_thread_token = nullptr;
+  if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw_thread_token)) {
+    Handle thread_token(raw_thread_token);
+    return ERROR_ACCESS_DENIED;
+  }
+  if (GetLastError() != ERROR_NO_TOKEN) return ERROR_ACCESS_DENIED;
+  std::wstring station;
+  error = ObjectName(GetProcessWindowStation(), &station);
+  if (error) return error;
+  if (_wcsicmp(station.c_str(), L"WinSta0") != 0) return ERROR_ACCESS_DENIED;
+  std::wstring desktop;
+  error = ObjectName(GetThreadDesktop(GetCurrentThreadId()), &desktop);
+  if (error) return error;
+  if (_wcsicmp(desktop.c_str(), L"Default") != 0) return ERROR_ACCESS_DENIED;
+  error = ConsoleSession(session);
+  if (error) return error;
+  // This entry point grants no recovery/capture access. It only locks the
+  // caller's own active interactive console session.
+  return LockWorkStation() ? ERROR_SUCCESS : LastErrorOr(ERROR_ACCESS_DENIED);
+}
+
 DWORD CopyTokenSid(PSID sid, std::vector<BYTE>* destination) {
   if (!IsValidSid(sid)) return ERROR_INVALID_SID;
   const DWORD bytes = GetLengthSid(sid);
@@ -1201,7 +1245,8 @@ class InputSession {
     }
     const bool accepted = injector_.Inject(
         payload.data(), payload.size(), displays_,
-        (request.flags & bao_screen::kSecureInputLocalYielding) != 0);
+        (request.flags & bao_screen::kSecureInputLocalYielding) != 0,
+        /*map_to_single_secure_display=*/true);
     const auto result = injector_.LastResult();
     reply->stage = result.stage == bao_screen::InputInjectionStage::kGetCursorPos
         ? bao_screen::SecureInputStage::kGetCursorPos
@@ -1531,7 +1576,8 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
     if (!error && WaitForSingleObject(stop.get(), 0) != WAIT_TIMEOUT)
       error = ERROR_CANCELLED;
     bao_screen::PrivacyDisplayInfo info;
-    if (!error) error = display.Begin(&info);
+    if (!error) error = display.Begin(&info, &state->enabled_vdd);
+    enabled = state->enabled_vdd != 0;
     if (!error) wcscpy_s(state->device_name, info.device_name.c_str());
     state->error = error;
     MemoryBarrier();
@@ -1554,6 +1600,10 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
   if (!error && enabled) {
     bool changed = false;
     error = bao_screen::PrivacyDisplay::SetMttVddEnabled(false, &changed);
+    if (!error) {
+      state->enabled_vdd = 0;
+      MemoryBarrier();
+    }
   }
   state->restore_error = error;
   if (recovery) {
@@ -1568,6 +1618,8 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
+  if (argc > 1 && std::wcscmp(argv[1], L"--lock-session") == 0)
+    return static_cast<int>(RunUserSessionLock(argc, argv));
   if (argc > 1 && (std::wcscmp(argv[1], L"--privacy-guard") == 0 ||
                    std::wcscmp(argv[1], L"--privacy-recover") == 0 ||
                    std::wcscmp(argv[1], L"--privacy-inspect") == 0)) {

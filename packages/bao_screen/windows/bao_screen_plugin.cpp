@@ -824,6 +824,15 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
     }
     if (secure_mode && !err.empty())
       LogCaptureState("mode=secure input_unavailable error=" + err);
+    if (secure_mode && require_secure_capture &&
+        !secure_capture.input_ready()) {
+      // The frame and input pipes are independent. Keep the secure desktop
+      // visible while reporting that password/control input is unavailable;
+      // InjectInput stays on the secure client and fails closed without a
+      // ready input pipe.
+      if (err.empty()) err = "secure_input_not_ready";
+      report_capture("mode=secure input_not_ready video_only error=" + err);
+    }
     bool prefetched_frame = false;
     if (secure_mode) {
       const auto deadline = std::chrono::steady_clock::now() +
@@ -1106,6 +1115,10 @@ void BaoScreenPlugin::HandleMethodCall(
           flutter::EncodableValue(d.primary);
       item[flutter::EncodableValue("active")] =
           flutter::EncodableValue(d.active);
+      if (!d.stable_id.empty()) {
+        item[flutter::EncodableValue("stableId")] =
+            flutter::EncodableValue(d.stable_id);
+      }
       list.push_back(flutter::EncodableValue(std::move(item)));
     }
     result->Success(flutter::EncodableValue(std::move(list)));
@@ -1123,16 +1136,8 @@ void BaoScreenPlugin::HandleMethodCall(
       std::lock_guard<std::mutex> lock(displays_mutex_);
       cached_displays_ = displays;
     }
-    const WinDisplayInfo* target = nullptr;
-    for (const auto& d : displays) {
-      if (d.id == display_id) {
-        target = &d;
-        break;
-      }
-    }
-    if (!target && !displays.empty()) {
-      target = &displays.front();
-    }
+    const WinDisplayInfo* target =
+        SelectCaptureDisplay(displays, display_id, false, {});
     flutter::EncodableList list;
     if (target) {
       const auto modes = ListDisplayModes(*target);
@@ -1167,16 +1172,8 @@ void BaoScreenPlugin::HandleMethodCall(
       height = GetIntArg(*args, "height", 0);
     }
     auto displays = EnumerateDisplays(GetFlutterViewHwnd());
-    const WinDisplayInfo* target = nullptr;
-    for (const auto& d : displays) {
-      if (d.id == display_id) {
-        target = &d;
-        break;
-      }
-    }
-    if (!target && !displays.empty()) {
-      target = &displays.front();
-    }
+    const WinDisplayInfo* target =
+        SelectCaptureDisplay(displays, display_id, false, {});
     const bool ok =
         target ? SetDisplayResolution(*target, width, height) : false;
     if (ok) {

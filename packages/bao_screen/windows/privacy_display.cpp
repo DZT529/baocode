@@ -30,6 +30,7 @@ constexpr UINT32 kSetFlags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_
 constexpr UINT32 kMaxPaths = 256;
 constexpr UINT32 kMaxModes = 1024;
 constexpr DWORD kMaxFileBytes = 1024 * 1024;
+constexpr uint32_t kSnapshotOwnsVdd = 1u;
 constexpr wchar_t kStateFile[] = L"privacy-display-state.bin";
 std::mutex g_operation_mutex;
 thread_local std::vector<HDESK>* g_open_desktops = nullptr;
@@ -51,6 +52,7 @@ struct Snapshot {
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
   std::vector<WindowPlacementRecord> windows;
+  bool owns_vdd = false;
 };
 
 #pragma pack(push, 1)
@@ -167,6 +169,7 @@ DWORD EncodeSnapshot(const Snapshot& state, DWORD session, std::vector<BYTE>* by
   header.mode_size = sizeof(DISPLAYCONFIG_MODE_INFO);
   header.query_flags = kQueryFlags;
   header.session_id = session;
+  header.reserved = state.owns_vdd ? kSnapshotOwnsVdd : 0;
   header.path_count = static_cast<uint32_t>(state.paths.size());
   header.mode_count = static_cast<uint32_t>(state.modes.size());
   header.window_count = static_cast<uint32_t>(state.windows.size());
@@ -200,7 +203,9 @@ DWORD DecodeSnapshot(const std::vector<BYTE>& bytes, Snapshot* state) {
       header.header_size != (legacy ? kLegacyHeaderSize : sizeof(header)) ||
       header.path_size != sizeof(DISPLAYCONFIG_PATH_INFO) ||
       header.mode_size != sizeof(DISPLAYCONFIG_MODE_INFO) ||
-      header.query_flags != kQueryFlags || header.reserved ||
+      header.query_flags != kQueryFlags ||
+      (header.reserved & ~kSnapshotOwnsVdd) ||
+      (legacy && header.reserved) ||
       !header.path_count || header.path_count > kMaxPaths ||
       !header.mode_count || header.mode_count > kMaxModes ||
       (!legacy && (header.window_size != sizeof(WindowPlacementRecord) ||
@@ -222,6 +227,7 @@ DWORD DecodeSnapshot(const std::vector<BYTE>& bytes, Snapshot* state) {
   state->paths.resize(header.path_count);
   state->modes.resize(header.mode_count);
   state->windows.resize(legacy ? 0 : header.window_count);
+  state->owns_vdd = !legacy && (header.reserved & kSnapshotOwnsVdd) != 0;
   std::memcpy(state->paths.data(), bytes.data() + header.header_size, path_bytes);
   std::memcpy(state->modes.data(), bytes.data() + header.header_size + path_bytes, mode_bytes);
   if (window_bytes) std::memcpy(state->windows.data(),
@@ -431,9 +437,13 @@ bool RestoredTopologyMatches(const Snapshot& expected, const Snapshot& actual) {
     // Position also preserves which source occupies (0, 0), the primary display.
     // Compare values through each path's indices, not mode enumeration order.
     if (wanted.width != restored.width || wanted.height != restored.height ||
+        wanted.pixelFormat != restored.pixelFormat ||
         wanted.position.x != restored.position.x ||
         wanted.position.y != restored.position.y ||
-        path.targetInfo.rotation != found->targetInfo.rotation) return false;
+        path.targetInfo.rotation != found->targetInfo.rotation ||
+        path.targetInfo.scaling != found->targetInfo.scaling ||
+        path.targetInfo.scanLineOrdering != found->targetInfo.scanLineOrdering)
+      return false;
     const auto& wanted_refresh = path.targetInfo.refreshRate;
     const auto& restored_refresh = found->targetInfo.refreshRate;
     if (wanted_refresh.Numerator && wanted_refresh.Denominator &&
@@ -545,6 +555,15 @@ DWORD CompleteRestore(HANDLE file, const Snapshot& expected, DWORD window_error)
     ReportRecoveryError(L"final-topology", ERROR_BAD_CONFIGURATION);
     return ERROR_BAD_CONFIGURATION;
   }
+  if (expected.owns_vdd) {
+    bool changed = false;
+    error = PrivacyDisplay::SetMttVddEnabled(false, &changed);
+    if (error == ERROR_NOT_FOUND) error = ERROR_SUCCESS;
+    if (error) {
+      ReportRecoveryError(L"disable-owned-vdd", error);
+      return error;
+    }
+  }
   error = DeleteState(file);
   if (error) ReportRecoveryError(L"delete", error);
   return error;
@@ -576,6 +595,22 @@ DWORD SaveState(const std::wstring& path, const Snapshot& state, Handle* held) {
     DeleteState(raw);
     return error;
   }
+  return ERROR_SUCCESS;
+}
+
+DWORD RewriteStateOwnership(HANDLE file, const Snapshot& state) {
+  if (!file || file == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+  DWORD session = 0;
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return LastError();
+  std::vector<BYTE> bytes;
+  DWORD error = EncodeSnapshot(state, session, &bytes);
+  if (error != ERROR_SUCCESS) return error;
+  LARGE_INTEGER origin = {};
+  if (!SetFilePointerEx(file, origin, nullptr, FILE_BEGIN)) return LastError();
+  DWORD written = 0;
+  if (!WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written,
+                 nullptr) || written != bytes.size() || !FlushFileBuffers(file))
+    return LastError(ERROR_WRITE_FAULT);
   return ERROR_SUCCESS;
 }
 
@@ -659,9 +694,71 @@ void ReportLockTimeout(DWORD session, bool lock_called, BOOL lock_ok,
   DeregisterEventSource(log);
 }
 
+DWORD RequestInteractiveSessionLock(DWORD session) {
+  if (!session || session == MAXDWORD ||
+      WTSGetActiveConsoleSessionId() != session)
+    return ERROR_CTX_WINSTATION_NOT_FOUND;
+  // LockWorkStation must run under the console user's interactive token.
+  // The SYSTEM recovery worker may return TRUE without leaving Default.
+  HANDLE raw_token = nullptr;
+  if (!WTSQueryUserToken(session, &raw_token))
+    return LastError(ERROR_ACCESS_DENIED);
+  Handle token(raw_token);
+  DWORD token_session = MAXDWORD, needed = 0;
+  TOKEN_TYPE token_type = TokenImpersonation;
+  if (!GetTokenInformation(token.get(), TokenSessionId, &token_session,
+                           sizeof(token_session), &needed) ||
+      !GetTokenInformation(token.get(), TokenType, &token_type,
+                           sizeof(token_type), &needed)) return LastError();
+  if (token_session != session || token_type != TokenPrimary)
+    return ERROR_ACCESS_DENIED;
+
+  const std::wstring directory = ServiceDirectory();
+  if (directory.empty()) return ERROR_PATH_NOT_FOUND;
+  const std::wstring executable = directory + L"\\baocode-secure-capture-worker.exe";
+  wchar_t current[MAX_PATH] = {};
+  const DWORD count = GetModuleFileNameW(nullptr, current, MAX_PATH);
+  if (!count || count >= MAX_PATH || _wcsicmp(current, executable.c_str()) != 0)
+    return ERROR_ACCESS_DENIED;
+  Handle directory_handle;
+  DWORD error = CheckDirectory(directory, &directory_handle);
+  if (error) return error;
+  Handle image(CreateFileW(executable.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (!image.valid()) return LastError();
+  if (!RegularProtectedFile(image.get())) return ERROR_ACCESS_DENIED;
+  if (WTSGetActiveConsoleSessionId() != session)
+    return ERROR_CTX_WINSTATION_NOT_FOUND;
+
+  std::wstring command = L"\"" + executable + L"\" --lock-session " +
+      std::to_wstring(session);
+  wchar_t desktop[] = L"winsta0\\default";
+  STARTUPINFOW startup = {};
+  startup.cb = sizeof(startup);
+  startup.lpDesktop = desktop;
+  PROCESS_INFORMATION process = {};
+  if (!CreateProcessAsUserW(token.get(), executable.c_str(), command.data(),
+      nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, directory.c_str(),
+      &startup, &process)) return LastError(ERROR_ACCESS_DENIED);
+  Handle child(process.hProcess), thread(process.hThread);
+  const DWORD wait = WaitForSingleObject(child.get(), 5000);
+  if (wait != WAIT_OBJECT_0) {
+    error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : LastError();
+    // Do not leave a delayed lock request behind after reporting failure.
+    TerminateProcess(child.get(), error);
+    WaitForSingleObject(child.get(), 1000);
+    return error;
+  }
+  DWORD exit_code = ERROR_GEN_FAILURE;
+  if (!GetExitCodeProcess(child.get(), &exit_code)) return LastError();
+  return exit_code;
+}
+
 DWORD EnsureLocked() {
   const DWORD session = WTSGetActiveConsoleSessionId();
   auto locked = [session]() {
+    if (!session || session == MAXDWORD ||
+        WTSGetActiveConsoleSessionId() != session) return false;
     wchar_t* raw = nullptr;
     DWORD bytes = 0;
     if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
@@ -675,13 +772,16 @@ DWORD EnsureLocked() {
   if (locked() && SecureInputDesktop()) return ERROR_SUCCESS;
   // WTS can still report LOCK while the active input desktop is Default.
   // Request the lock whenever the combined confirmation above is incomplete.
-  const BOOL lock_ok = LockWorkStation();
-  if (!lock_ok) return LastError(ERROR_ACCESS_DENIED);
+  const DWORD lock_error = RequestInteractiveSessionLock(session);
+  if (lock_error) {
+    ReportLockTimeout(session, true, FALSE, lock_error);
+    return lock_error;
+  }
   for (int i = 0; i < 100; ++i) {
     if (locked() && SecureInputDesktop()) return ERROR_SUCCESS;
     Sleep(50);
   }
-  ReportLockTimeout(session, true, lock_ok, ERROR_SUCCESS);
+  ReportLockTimeout(session, true, TRUE, ERROR_SUCCESS);
   return ERROR_TIMEOUT;
 }
 
@@ -769,6 +869,26 @@ DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session) {
   return ERROR_SUCCESS;
 }
 
+DWORD RestoreWindowsOnDesktop(const std::vector<WindowPlacementRecord>& original,
+                             bool lock_session,
+                             PrivacyWindowRestoreSummary* windows) {
+  DWORD error = RestorePrivacyWindows(original, windows);
+  if (error != ERROR_NOT_SUPPORTED || !lock_session) return error;
+  // A saved maximized window cannot be restored without activating it while
+  // Default is visible. Topology may already match, so request the secure
+  // desktop here too, then retry placements once with the user safely locked.
+  error = EnsureLocked();
+  if (error) { ReportRecoveryError(L"window-lock", error); return error; }
+  error = BindInputDesktop();
+  if (error) { ReportRecoveryError(L"window-desktop", error); return error; }
+  if (!SecureInputDesktop()) {
+    ReportRecoveryError(L"window-desktop-verify", ERROR_ACCESS_DENIED);
+    return ERROR_ACCESS_DENIED;
+  }
+  *windows = {};
+  return RestorePrivacyWindows(original, windows);
+}
+
 DWORD RestoreOnDesktop(bool lock_session) {
   const std::wstring directory = ServiceDirectory();
   if (directory.empty()) {
@@ -792,7 +912,7 @@ DWORD RestoreOnDesktop(bool lock_session) {
   error = RestoreTopologyIfNeeded(&original, lock_session);
   if (error != ERROR_SUCCESS) return error;
   PrivacyWindowRestoreSummary windows;
-  const DWORD window_error = RestorePrivacyWindows(original.windows, &windows);
+  const DWORD window_error = RestoreWindowsOnDesktop(original.windows, lock_session, &windows);
   if (window_error) {
     wchar_t message[192] = {};
     swprintf_s(message, L"BaoCode privacy window restore: error=%lu restored=%u new=%u failed=%u\n",
@@ -800,6 +920,49 @@ DWORD RestoreOnDesktop(bool lock_session) {
     OutputDebugStringW(message);
   }
   return CompleteRestore(file.get(), original, window_error);
+}
+
+DWORD FindMttVddDevice(DEVINST* selected, bool* was_disabled) {
+  if (!selected || !was_disabled) return ERROR_INVALID_PARAMETER;
+  *selected = 0;
+  *was_disabled = false;
+  const GUID display_class = {0x4d36e968, 0xe325, 0x11ce,
+      {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+  HDEVINFO devices = SetupDiGetClassDevsW(
+      &display_class, nullptr, nullptr, DIGCF_PRESENT);
+  if (devices == INVALID_HANDLE_VALUE) return LastError();
+  DWORD error = ERROR_NOT_FOUND;
+  for (DWORD index = 0;; ++index) {
+    SP_DEVINFO_DATA device = {};
+    device.cbSize = sizeof(device);
+    if (!SetupDiEnumDeviceInfo(devices, index, &device)) {
+      const DWORD enumeration_error = LastError(ERROR_NO_MORE_ITEMS);
+      if (enumeration_error != ERROR_NO_MORE_ITEMS) error = enumeration_error;
+      break;
+    }
+    DWORD type = 0, needed = 0;
+    SetupDiGetDeviceRegistryPropertyW(devices, &device, SPDRP_HARDWAREID,
+                                      &type, nullptr, 0, &needed);
+    if (!needed || needed > 65536 || needed % sizeof(wchar_t)) continue;
+    std::vector<wchar_t> ids(needed / sizeof(wchar_t) + 2, L'\0');
+    if (!SetupDiGetDeviceRegistryPropertyW(devices, &device, SPDRP_HARDWAREID,
+        &type, reinterpret_cast<BYTE*>(ids.data()), needed, nullptr) ||
+        type != REG_MULTI_SZ || !MultiSzContainsExact(ids, L"Root\\MttVDD"))
+      continue;
+    if (*selected) { error = ERROR_DUP_NAME; break; }
+    ULONG status = 0, problem = 0;
+    const CONFIGRET result = CM_Get_DevNode_Status(
+        &status, &problem, device.DevInst, 0);
+    if (result != CR_SUCCESS) {
+      error = CM_MapCrToWin32Err(result, ERROR_GEN_FAILURE);
+      break;
+    }
+    *selected = device.DevInst;
+    *was_disabled = problem == CM_PROB_DISABLED;
+    error = ERROR_SUCCESS;
+  }
+  SetupDiDestroyDeviceInfoList(devices);
+  return error;
 }
 
 std::string JsonString(const std::wstring& value) {
@@ -820,7 +983,8 @@ PrivacyDisplay::~PrivacyDisplay() {
   if (active_) Restore(true);
 }
 
-DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
+DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info,
+                            uint32_t* owned_vdd_state) {
   if (!info) return ERROR_INVALID_PARAMETER;
   if (active_) return ERROR_BUSY;
   const DWORD result = OnInputDesktop([&]() -> DWORD {
@@ -840,6 +1004,10 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
     if (error != ERROR_SUCCESS) return error;
     error = SnapshotPrivacyWindows(&original.windows);
     if (error != ERROR_SUCCESS) return error;
+    bool vdd_enabled_before = false;
+    error = IsMttVddEnabled(&vdd_enabled_before);
+    if (error != ERROR_SUCCESS) return error;
+    original.owns_vdd = !vdd_enabled_before;
     // Persist both the local topology and window positions before enabling a
     // disabled driver, because that operation can already move application UI.
     Handle file;
@@ -847,6 +1015,18 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info) {
     if (error != ERROR_SUCCESS) return error;
     bool enabled = false;
     error = SetMttVddEnabled(true, &enabled);
+    if (enabled && owned_vdd_state) {
+      *owned_vdd_state = 1;
+      MemoryBarrier();
+    }
+    if (error == ERROR_SUCCESS && original.owns_vdd != enabled) {
+      // The device may have been enabled by another owner between the status
+      // query and our transition. Persist the actual transition result before
+      // applying the privacy topology so recovery never disables that owner's
+      // already-enabled device.
+      original.owns_vdd = enabled;
+      error = RewriteStateOwnership(file.get(), original);
+    }
     Snapshot available;
     if (error == ERROR_SUCCESS)
       error = Query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE, &available);
@@ -920,43 +1100,29 @@ DWORD PrivacyDisplay::Recover(bool lock_session) {
   return error;
 }
 
+DWORD PrivacyDisplay::IsMttVddEnabled(bool* enabled) {
+  if (!enabled) return ERROR_INVALID_PARAMETER;
+  *enabled = false;
+  DEVINST device = 0;
+  bool disabled = false;
+  const DWORD error = FindMttVddDevice(&device, &disabled);
+  if (error != ERROR_SUCCESS) return error;
+  *enabled = !disabled;
+  return ERROR_SUCCESS;
+}
+
 DWORD PrivacyDisplay::SetMttVddEnabled(bool enabled, bool* changed) {
   if (!changed) return ERROR_INVALID_PARAMETER;
   *changed = false;
-  const GUID display_class = {0x4d36e968, 0xe325, 0x11ce,
-      {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
-  HDEVINFO devices = SetupDiGetClassDevsW(&display_class, nullptr, nullptr, DIGCF_PRESENT);
-  if (devices == INVALID_HANDLE_VALUE) return LastError();
   DEVINST selected = 0;
   bool was_disabled = false;
-  DWORD error = ERROR_NOT_FOUND;
-  for (DWORD index = 0;; ++index) {
-    SP_DEVINFO_DATA device = {};
-    device.cbSize = sizeof(device);
-    if (!SetupDiEnumDeviceInfo(devices, index, &device)) break;
-    DWORD type = 0, needed = 0;
-    SetupDiGetDeviceRegistryPropertyW(devices, &device, SPDRP_HARDWAREID,
-                                      &type, nullptr, 0, &needed);
-    if (!needed || needed > 65536 || needed % sizeof(wchar_t)) continue;
-    std::vector<wchar_t> ids(needed / sizeof(wchar_t) + 2, L'\0');
-    if (!SetupDiGetDeviceRegistryPropertyW(devices, &device, SPDRP_HARDWAREID,
-        &type, reinterpret_cast<BYTE*>(ids.data()), needed, nullptr) ||
-        type != REG_MULTI_SZ || !MultiSzContainsExact(ids, L"Root\\MttVDD")) continue;
-    if (selected) { error = ERROR_DUP_NAME; break; }
-    ULONG status = 0, problem = 0;
-    const CONFIGRET result = CM_Get_DevNode_Status(&status, &problem, device.DevInst, 0);
-    if (result != CR_SUCCESS) { error = CM_MapCrToWin32Err(result, ERROR_GEN_FAILURE); break; }
-    selected = device.DevInst;
-    was_disabled = problem == CM_PROB_DISABLED;
-    error = ERROR_SUCCESS;
-  }
+  DWORD error = FindMttVddDevice(&selected, &was_disabled);
   if (error == ERROR_SUCCESS && was_disabled == enabled) {
     const CONFIGRET result = enabled ? CM_Enable_DevNode(selected, 0)
         : CM_Disable_DevNode(selected, CM_DISABLE_UI_NOT_OK);
     error = CM_MapCrToWin32Err(result, ERROR_GEN_FAILURE);
     *changed = error == ERROR_SUCCESS;
   }
-  SetupDiDestroyDeviceInfoList(devices);
   return error;
 }
 

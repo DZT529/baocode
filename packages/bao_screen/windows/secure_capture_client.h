@@ -31,6 +31,9 @@ class SecureCaptureClient {
 
   bool Start(const WinDisplayInfo& display, int32_t max_width,
              int32_t max_height, std::string* error_out);
+  // Secure privacy sessions need an input pipe as well as a frame pipe. A
+  // worker may publish video before that separate handshake is ready.
+  bool input_ready();
   void Stop();
   bool InjectInput(const uint8_t* payload, size_t length, bool local_yielding,
                    SecureInputReply* reply, std::string* error_out);

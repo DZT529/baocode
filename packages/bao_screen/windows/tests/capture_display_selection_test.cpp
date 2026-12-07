@@ -1,9 +1,13 @@
 // Pure selection checks: no capture, input, services, or display changes.
 #include "../capture_display_selection.h"
+#include "../input_event_validation.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <limits>
 
 namespace {
 int checks = 0;
@@ -27,6 +31,10 @@ bao_screen::WinDisplayInfo Display(int32_t id, const wchar_t* name,
   display.x = id == 2 ? 2560 : 0;
   return display;
 }
+
+void WriteFloat(uint8_t* destination, float value) {
+  std::memcpy(destination, &value, sizeof(value));
+}
 }  // namespace
 
 int main() {
@@ -45,6 +53,28 @@ int main() {
   }
   Check(SelectCaptureDisplay(displays, 0, false, {}) == &displays[1],
         "default selection retains active-output behavior");
+  Check(SelectInputDisplay(displays, 2) == &displays[1],
+        "input uses an explicit display id when it is present");
+  Check(!SelectInputDisplay(displays, 99),
+        "input rejects a stale explicit display id instead of retargeting it");
+  Check(SelectInputDisplay(displays, 0) == &displays[1],
+        "legacy input id zero uses the active output");
+  Check(!SelectInputDisplay(displays, 99, true),
+        "secure alias is limited to a single endpoint display");
+  std::vector<WinDisplayInfo> secure_displays = {
+      Display(0, L"\\\\.\\DISPLAY9", true)};
+  Check(SelectInputDisplay(secure_displays, 99, true) == &secure_displays[0],
+        "secure single-display endpoint maps remote IDs to its authorized output");
+  Check(!SelectInputDisplay(secure_displays, 99),
+        "ordinary single-display endpoint still rejects unknown explicit IDs");
+  displays[0].primary = true;
+  for (auto& display : displays) display.active = false;
+  Check(SelectInputDisplay(displays, 0) == &displays[0],
+        "legacy input id zero falls back to the primary output");
+  displays[0].primary = false;
+  Check(SelectInputDisplay(displays, 0) == &displays[0],
+        "legacy input id zero falls back to the first output");
+  displays[1].active = true;
   Check(!SelectCaptureDisplay(displays, 99, false, {}),
         "stale explicit selection does not fall back to active output");
   Check(!SelectCaptureDisplay(displays, -1, false, {}),
@@ -80,6 +110,48 @@ int main() {
   Check(!SelectCaptureDisplay({}, 0, false, {}) &&
             !SelectCaptureDisplay({}, 3, true, privacy_device),
         "empty output list cannot select an output");
+
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float infinity = std::numeric_limits<float>::infinity();
+  Check(IsFiniteInputPair(0.2f, -0.4f) && !IsFiniteInputPair(nan, 0.0f) &&
+            !IsFiniteInputPair(0.0f, infinity),
+        "pointer input rejects non-finite coordinates and deltas");
+  Check(ClassifyPointerButtonPosition(-1.0f, -1.0f) ==
+            PointerButtonPositionKind::kCurrentCursor &&
+            ClassifyPointerButtonPosition(0.5f, 0.7f) ==
+                PointerButtonPositionKind::kNormalized &&
+            ClassifyPointerButtonPosition(nan, -1.0f) ==
+                PointerButtonPositionKind::kInvalid,
+        "button keeps negative current-cursor sentinel and rejects NaN");
+
+  uint8_t modern_scroll[11] = {4, 2, 0};
+  WriteFloat(modern_scroll + 3, -12.5f);
+  WriteFloat(modern_scroll + 7, 48.25f);
+  PointerScrollInput scroll;
+  Check(DecodePointerScrollInput(modern_scroll, sizeof(modern_scroll), &scroll) &&
+            scroll.has_display_id && scroll.display_id == 2 &&
+            scroll.dx == -12.5f && scroll.dy == 48.25f,
+        "modern scroll parses and preserves its display ID");
+  Check(SelectInputDisplay(displays, scroll.display_id) == &displays[1] &&
+            !SelectInputDisplay(displays, 99),
+        "modern scroll display selection rejects stale IDs");
+  Check(SelectInputDisplay(secure_displays, scroll.display_id, true) ==
+            &secure_displays[0],
+        "secure scroll maps the remote ID to its single endpoint display");
+
+  uint8_t legacy_scroll[9] = {4};
+  WriteFloat(legacy_scroll + 1, 1.0f);
+  WriteFloat(legacy_scroll + 5, -2.0f);
+  Check(DecodePointerScrollInput(legacy_scroll, sizeof(legacy_scroll), &scroll) &&
+            !scroll.has_display_id && scroll.dx == 1.0f && scroll.dy == -2.0f,
+        "nine-byte legacy scroll remains supported without a display ID");
+  uint8_t malformed_scroll[10] = {4};
+  Check(!DecodePointerScrollInput(malformed_scroll, sizeof(malformed_scroll),
+                                  &scroll),
+        "partial scroll header is rejected");
+  WriteFloat(modern_scroll + 3, nan);
+  Check(!DecodePointerScrollInput(modern_scroll, sizeof(modern_scroll), &scroll),
+        "modern scroll rejects NaN deltas");
   std::cout << "PASS: " << checks << " capture display selection checks\n";
   return 0;
 }

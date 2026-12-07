@@ -367,11 +367,54 @@ bool SecureCaptureClient::InputRequestLocked(SecureInputCommand command,
   return true;
 }
 
+bool SecureCaptureClient::input_ready() {
+  // The input handle is installed during Start and only touched while holding
+  // input_mutex_. This keeps the capture thread's readiness check race-free
+  // with the input method-channel call.
+  std::lock_guard<std::mutex> lock(input_mutex_);
+  return input_pipe_ != INVALID_HANDLE_VALUE && !input_fault_.load();
+}
+
 bool SecureCaptureClient::InjectInput(const uint8_t* payload, size_t length,
     bool local_yielding, SecureInputReply* reply, std::string* error_out) {
   std::lock_guard<std::mutex> lock(input_mutex_);
-  return InputRequestLocked(SecureInputCommand::kInject, payload, length,
-                            local_yielding, reply, error_out);
+  // The worker can switch desktops between the first secure frame and the
+  // input request. In that window it deliberately returns ERROR_RETRY so the
+  // caller does not inject into a stale desktop. Retry only that explicit
+  // transition result; transport failures must surface immediately so the
+  // capture loop can restart the worker.
+  constexpr ULONGLONG kTransitionRetryBudgetMs = 300;
+  constexpr DWORD kTransitionRetryDelayMs = 25;
+  const ULONGLONG retry_deadline =
+      GetTickCount64() + kTransitionRetryBudgetMs;
+  SecureInputReply last_reply;
+  std::string last_error;
+  for (;;) {
+    last_reply = {};
+    last_error.clear();
+    const bool ok = InputRequestLocked(SecureInputCommand::kInject, payload,
+                                       length, local_yielding, &last_reply,
+                                       &last_error);
+    const bool retryable_transition =
+        last_reply.error_code == ERROR_RETRY && last_reply.requested == 0 &&
+        last_reply.sent == 0 &&
+        (last_reply.stage == SecureInputStage::kNone ||
+         last_reply.stage == SecureInputStage::kGeneration ||
+         last_reply.stage == SecureInputStage::kVerifyDesktop);
+    if (ok || !retryable_transition) {
+      if (reply) *reply = last_reply;
+      if (error_out) *error_out = last_error;
+      return ok;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now >= retry_deadline) {
+      if (reply) *reply = last_reply;
+      if (error_out) *error_out = last_error;
+      return false;
+    }
+    const DWORD remaining = static_cast<DWORD>(retry_deadline - now);
+    Sleep(std::min<DWORD>(kTransitionRetryDelayMs, remaining));
+  }
 }
 
 bool SecureCaptureClient::InspectInput(SecureInputDiagnostics* diagnostics,

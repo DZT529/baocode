@@ -17,6 +17,34 @@ void Check(bool condition, const char* message) {
 int main() {
   using namespace bao_screen;
   PrivacyGuard guard;
+  guard.worker_image.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  guard.process.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Check(!!guard.worker_image && !!guard.process, "worker lifetime test handles");
+  const HANDLE image_handle = guard.worker_image.get();
+  ReleaseIdlePrivacyWorkerImage(&guard);
+  DWORD flags = 0;
+  Check(guard.worker_image.get() == image_handle &&
+            GetHandleInformation(image_handle, &flags),
+        "running worker retains its image protection");
+  guard.host_pid = 123;
+  guard.owned_vdd = true;
+  guard.recovery.StartAttempt(100);
+  guard.process.reset();  // FinishPrivacy has consumed the worker's exit.
+  ReleaseIdlePrivacyWorkerImage(&guard);
+  SetLastError(ERROR_SUCCESS);
+  Check(!guard.worker_image &&
+            !GetHandleInformation(image_handle, &flags) &&
+            GetLastError() == ERROR_INVALID_HANDLE,
+        "exited worker releases its image handle");
+  Check(guard.host_pid == 123 && guard.owned_vdd &&
+            guard.recovery.attempts == 1 &&
+            guard.recovery.retry_after == 1100,
+        "releasing an exited image preserves recovery ownership and budget");
+  guard.worker_image.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Check(!!guard.worker_image, "failed launch image test handle");
+  ReleaseIdlePrivacyWorkerImage(&guard);
+  Check(!guard.worker_image, "failed launch without a process releases image");
+  guard = PrivacyGuard();
   Check(!PrivacyRecoveryDue(guard, false, 100), "no pending snapshot");
   Check(PrivacyRecoveryDue(guard, true, 100),
         "pending snapshot without a process must recover");

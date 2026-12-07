@@ -39,9 +39,10 @@ struct PrivacyDisplayInfo {
 // validated before restore; native structure-size mismatches are rejected.
 // Restore and failed-Begin rollback save the idle display configuration; privacy
 // mode remains temporary. Successful restore rechecks each target's resolution,
-// desktop position (including the primary at the origin), rotation, and any
-// explicitly saved refresh rate after
-// window restoration before removing the file. Failed restore preserves recovery state.
+// source pixel format, desktop position (including the primary at the origin),
+// rotation, scaling, scan-line ordering, and any explicitly saved refresh rate
+// after window restoration before removing the file. Failed restore preserves
+// recovery state.
 // Destruction of an active instance requests a locked restore; a failed locked
 // restore is never followed by an unlocked destructor fallback.
 class PrivacyDisplay {
@@ -51,12 +52,16 @@ class PrivacyDisplay {
   PrivacyDisplay(const PrivacyDisplay&) = delete;
   PrivacyDisplay& operator=(const PrivacyDisplay&) = delete;
 
-  DWORD Begin(PrivacyDisplayInfo* info);
+  // [owned_vdd_state] may point to the broker's shared guard state. It is set
+  // as soon as Begin itself enables the device, so recovery can clean it up
+  // even if the worker exits before normal shutdown.
+  DWORD Begin(PrivacyDisplayInfo* info, uint32_t* owned_vdd_state = nullptr);
   DWORD Restore(bool lock_session);
   static DWORD Recover(bool lock_session);
   // Exact Root\\MttVDD PnP node only; never touches another virtual adapter.
   // The caller owns a newly enabled node only when *changed is true, and must
   // restore topology successfully before disabling that owned node.
+  static DWORD IsMttVddEnabled(bool* enabled);
   static DWORD SetMttVddEnabled(bool enabled, bool* changed);
   // Read-only JSON topology/identity diagnostics; never saves or applies state.
   static DWORD Inspect(std::string* json);

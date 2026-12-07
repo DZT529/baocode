@@ -7,14 +7,41 @@
 
 namespace {
 HDEVINFO WINAPI TestGetClassDevsW(const GUID*, PCWSTR, HWND, DWORD);
-bool g_privacy_restored = false;
-int g_privacy_waits = 0;
+BOOL WINAPI TestEnumDeviceInfo(HDEVINFO, DWORD, PSP_DEVINFO_DATA);
+BOOL WINAPI TestGetDeviceRegistryPropertyW(HDEVINFO, PSP_DEVINFO_DATA, DWORD,
+                                           PDWORD, PBYTE, DWORD, PDWORD);
+BOOL WINAPI TestDestroyDeviceInfoList(HDEVINFO);
+BOOL WINAPI TestCallClassInstaller(DI_FUNCTION, HDEVINFO, PSP_DEVINFO_DATA);
+bool g_privacy_pending = false;
+int g_privacy_state_queries = 0;
 int g_vdd_queries = 0;
+enum class TestDeviceMode {
+  kCreateFailure,
+  kEmpty,
+  kEnumFailure,
+  kOneNode,
+  kRemoveFailure,
+  kEnumFailureAfterNode,
+};
+TestDeviceMode g_device_mode = TestDeviceMode::kEmpty;
+int g_remove_calls = 0;
+HANDLE g_test_privacy_mutex = nullptr;
+void Require(bool condition, const char* description);
 }
+#define BAOCODE_PRIVACY_DISPLAY_MUTEX_NAME \
+  L"Local\\BaoCodePrivacyDisplayGuard-vdd_pipe_stop_test"
 #define SetupDiGetClassDevsW TestGetClassDevsW
+#define SetupDiEnumDeviceInfo TestEnumDeviceInfo
+#define SetupDiGetDeviceRegistryPropertyW TestGetDeviceRegistryPropertyW
+#define SetupDiDestroyDeviceInfoList TestDestroyDeviceInfoList
+#define SetupDiCallClassInstaller TestCallClassInstaller
 #define wmain BaoCodeVddHelperEntryPointForTest
 #include "../vdd_helper.cpp"
 #undef wmain
+#undef SetupDiCallClassInstaller
+#undef SetupDiDestroyDeviceInfoList
+#undef SetupDiGetDeviceRegistryPropertyW
+#undef SetupDiEnumDeviceInfo
 #undef SetupDiGetClassDevsW
 
 #include <cstdlib>
@@ -27,11 +54,14 @@ DWORD AuthorizeSecureCaptureHost(const std::wstring&) {
 DWORD StageSecureCaptureServiceBinaries(const std::wstring&, std::wstring*) {
   return ERROR_CALL_NOT_IMPLEMENTED;
 }
-void RemoveSecureCaptureServiceFiles() {}
+bool RemoveSecureCaptureServiceFiles() { return true; }
 void RunSecureCaptureBroker(HANDLE) { std::abort(); }
 bool WaitForSecurePrivacyRestore() {
-  ++g_privacy_waits;
-  return g_privacy_restored;
+  return !g_privacy_pending;
+}
+bool IsSecurePrivacyRestorePending() {
+  ++g_privacy_state_queries;
+  return g_privacy_pending;
 }
 }  // namespace bao_screen
 
@@ -42,8 +72,66 @@ int g_failures = 0;
 
 HDEVINFO WINAPI TestGetClassDevsW(const GUID*, PCWSTR, HWND, DWORD) {
   ++g_vdd_queries;
-  SetLastError(ERROR_NO_MORE_ITEMS);
-  return INVALID_HANDLE_VALUE;
+  if (g_device_mode == TestDeviceMode::kCreateFailure) {
+    SetLastError(ERROR_ACCESS_DENIED);
+    return INVALID_HANDLE_VALUE;
+  }
+  SetLastError(ERROR_SUCCESS);
+  return reinterpret_cast<HDEVINFO>(static_cast<uintptr_t>(1));
+}
+
+BOOL WINAPI TestEnumDeviceInfo(HDEVINFO, DWORD index, PSP_DEVINFO_DATA data) {
+  if ((g_device_mode == TestDeviceMode::kOneNode ||
+       g_device_mode == TestDeviceMode::kRemoveFailure ||
+       g_device_mode == TestDeviceMode::kEnumFailureAfterNode) &&
+      index == 0) {
+    data->DevInst = static_cast<DEVINST>(42);
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+  }
+  if (g_device_mode == TestDeviceMode::kEnumFailure ||
+      (g_device_mode == TestDeviceMode::kEnumFailureAfterNode && index > 0)) {
+    SetLastError(ERROR_ACCESS_DENIED);
+  } else {
+    SetLastError(ERROR_NO_MORE_ITEMS);
+  }
+  return FALSE;
+}
+
+BOOL WINAPI TestGetDeviceRegistryPropertyW(HDEVINFO, PSP_DEVINFO_DATA,
+                                           DWORD property, PDWORD reg_type,
+                                           PBYTE buffer, DWORD size,
+                                           PDWORD required) {
+  Require(property == SPDRP_HARDWAREID,
+          "query only the hardware ID in the device fixture");
+  static const wchar_t hardware_id[] = L"Root\\MttVDD\0";
+  const DWORD bytes = sizeof(hardware_id);
+  if (reg_type) *reg_type = REG_MULTI_SZ;
+  if (required) *required = bytes;
+  if (!buffer || size < bytes) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return FALSE;
+  }
+  std::memcpy(buffer, hardware_id, bytes);
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+BOOL WINAPI TestDestroyDeviceInfoList(HDEVINFO) {
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
+}
+
+BOOL WINAPI TestCallClassInstaller(DI_FUNCTION function, HDEVINFO,
+                                   PSP_DEVINFO_DATA) {
+  Require(function == DIF_REMOVE, "only remove calls use the fixture");
+  ++g_remove_calls;
+  if (g_device_mode == TestDeviceMode::kRemoveFailure) {
+    SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+  }
+  SetLastError(ERROR_SUCCESS);
+  return TRUE;
 }
 
 void Check(bool condition, const char* description) {
@@ -233,23 +321,198 @@ void TestPendingPrivacyRejectsDisable() {
   Require(g_owner_pid == owner && g_owner_proc,
           "create harmless current-process VDD owner");
   const HANDLE previous_owner = g_owner_proc;
-  g_privacy_restored = false;
-  g_privacy_waits = 0;
+  g_privacy_pending = true;
+  g_privacy_state_queries = 0;
   g_vdd_queries = 0;
   Check(HandlePipeCommand("DISABLE", owner) ==
             "ERR privacy_recovery_pending\n",
-        "pending recovery rejects legacy disable explicitly");
-  Check(g_privacy_waits == 1 && g_vdd_queries == 0,
+        "pending recovery rejects disable explicitly");
+  Check(g_privacy_state_queries == 1 && g_vdd_queries == 0,
         "pending recovery never queries or disables display devices");
   Check(g_owner_pid == owner && g_owner_proc == previous_owner,
         "pending recovery preserves owner and its process handle");
+  g_privacy_pending = false;
   SetOwnerPid(0);
+}
+
+void TestOwnerCleanupKeepsRetryStateUntilRecovery() {
+  const DWORD owner = GetCurrentProcessId();
+  Require(SetOwnerPid(owner), "watch current process for VDD cleanup");
+  uint64_t generation = 0;
+  HANDLE previous_owner = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_owner_mu);
+    generation = g_owner_generation;
+    previous_owner = g_owner_proc;
+  }
+  g_device_mode = TestDeviceMode::kEmpty;
+  g_privacy_pending = true;
+  g_vdd_queries = 0;
+  Check(!TryCleanupOwnedVdd(generation),
+        "privacy recovery failure keeps VDD cleanup pending");
+  Check(!TryCleanupCurrentOwnedVdd(),
+        "service stop also preserves owner when recovery is pending");
+  Check(g_owner_pid == owner && g_owner_proc == previous_owner,
+        "failed recovery preserves owner retry state");
+  Check(g_vdd_queries == 0,
+        "pending recovery never enumerates devices during watchdog cleanup");
+
+  g_privacy_pending = false;
+  Check(TryCleanupOwnedVdd(generation),
+        "successful recovery completes VDD cleanup");
+  Check(g_owner_pid == 0 && g_owner_proc == nullptr,
+        "owner clears only after display cleanup succeeds");
+}
+
+void TestHardwareIdMustMatchExactly() {
+  Check(IsMttVddHardwareId(L"Root\\MttVDD"),
+        "recognize the exact MTT VDD hardware ID");
+  Check(IsMttVddHardwareId(L"root\\mttvdd"),
+        "hardware ID comparison ignores case");
+  Check(!IsMttVddHardwareId(L"Root\\MttVDDBackup"),
+        "reject hardware ID suffix matches");
+  Check(!IsMttVddHardwareId(L"Vendor\\Root\\MttVDD"),
+        "reject hardware ID prefix matches");
+}
+
+void TestStopKeepsRetryingUntilOwnerCleanupSucceeds() {
+  const DWORD owner = GetCurrentProcessId();
+  g_owner_changed_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  Require(g_owner_changed_event != nullptr,
+          "create owner-change event for watchdog fixture");
+  Require(SetOwnerPid(owner), "watch current process during service stop");
+  g_stop_event = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+  Require(g_stop_event != nullptr, "create already-signalled stop event");
+  g_privacy_pending = true;
+  std::thread watchdog(OwnerWatchdogLoop);
+  Sleep(3500);
+  g_privacy_pending = false;
+  watchdog.join();
+  Check(g_owner_pid == 0 && g_owner_proc == nullptr,
+        "service stop waits for cleanup before releasing owner state");
+  CloseHandle(g_stop_event);
+  g_stop_event = nullptr;
+  CloseHandle(g_owner_changed_event);
+  g_owner_changed_event = nullptr;
+}
+
+void TestPrivacyMutexBusyRejectsDeviceCommand() {
+  const DWORD owner = GetCurrentProcessId();
+  Require(SetOwnerPid(owner), "assign owner before privacy mutex busy check");
+  TestHandle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  TestHandle release(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Require(ready.value && release.value, "create mutex fixture events");
+  std::atomic<DWORD> mutex_wait{WAIT_FAILED};
+  std::thread holder([&]() {
+    mutex_wait.store(WaitForSingleObject(g_test_privacy_mutex, 0));
+    SetEvent(ready.value);
+    if (mutex_wait.load() == WAIT_OBJECT_0) {
+      WaitForSingleObject(release.value, 2000);
+      ReleaseMutex(g_test_privacy_mutex);
+    }
+  });
+  Require(WaitForSingleObject(ready.value, 1000) == WAIT_OBJECT_0 &&
+              mutex_wait.load() == WAIT_OBJECT_0,
+          "another thread owns the shared privacy mutex");
+  const int queries_before = g_vdd_queries;
+  const int state_queries_before = g_privacy_state_queries;
+  const ULONGLONG started = GetTickCount64();
+  const std::string response = HandlePipeCommand("DISABLE", owner);
+  const ULONGLONG elapsed = GetTickCount64() - started;
+  Check(response == "ERR privacy_display_busy\n",
+        "busy privacy mutex rejects device transition");
+  Check(HandlePipeCommand("ENABLE", owner) ==
+            "ERR privacy_display_busy\n",
+        "busy privacy mutex rejects ENABLE before touching the device");
+  uint64_t owner_generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_owner_mu);
+    owner_generation = g_owner_generation;
+  }
+  Check(!TryCleanupOwnedVdd(owner_generation),
+        "busy privacy mutex defers watchdog cleanup for retry");
+  Check(elapsed < 100,
+        "busy privacy mutex rejects without blocking pipe service");
+  Check(g_vdd_queries == queries_before &&
+            g_privacy_state_queries == state_queries_before,
+        "busy privacy mutex is checked before recovery or device state");
+  Check(g_owner_pid == owner,
+        "busy privacy mutex preserves watchdog owner state");
+  SetEvent(release.value);
+  holder.join();
+  SetOwnerPid(0);
+}
+
+void TestDeviceEnumerationResultsArePropagated() {
+  g_device_mode = TestDeviceMode::kEmpty;
+  Check(HandlePipeCommand("STATUS", 0) ==
+            "OK installed=0 enabled=0 started=0\n",
+        "successful empty device enumeration reports no installed VDD");
+  Check(DisableAllVddNodes(),
+        "successful empty device enumeration permits no-op disable");
+
+  g_device_mode = TestDeviceMode::kCreateFailure;
+  Check(HandlePipeCommand("STATUS", 0) == "ERR status_query_failed\n",
+        "device set creation failure propagates through STATUS");
+  Check(!DisableAllVddNodes(),
+        "device set creation failure does not report successful disable");
+
+  g_device_mode = TestDeviceMode::kEnumFailure;
+  Check(HandlePipeCommand("STATUS", 0) == "ERR status_query_failed\n",
+        "unexpected enumeration failure differs from an empty device list");
+  Check(!DisableAllVddNodes(),
+        "unexpected enumeration failure does not report successful disable");
+
+  const DWORD owner = GetCurrentProcessId();
+  Require(SetOwnerPid(owner), "assign owner before enumeration failure");
+  HANDLE previous_owner = g_owner_proc;
+  Check(HandlePipeCommand("DISABLE", owner) == "ERR disable_failed\n",
+        "DISABLE reports enumeration failure");
+  Check(g_owner_pid == owner && g_owner_proc == previous_owner,
+        "enumeration failure preserves owner retry state");
+  g_device_mode = TestDeviceMode::kEmpty;
+  Check(HandlePipeCommand("DISABLE", owner) == "OK enabled=0\n",
+        "successful empty enumeration completes disable");
+  Check(g_owner_pid == 0 && g_owner_proc == nullptr,
+        "owner clears after successful empty enumeration");
+}
+
+void TestDeviceRemovalFailuresArePropagated() {
+  g_device_mode = TestDeviceMode::kEmpty;
+  Check(RemoveExtraVddNodes(true),
+        "successful empty enumeration permits no-op removal");
+
+  g_device_mode = TestDeviceMode::kEnumFailure;
+  Check(!RemoveExtraVddNodes(true),
+        "unexpected enumeration termination fails removal");
+
+  g_device_mode = TestDeviceMode::kEnumFailureAfterNode;
+  Check(!RemoveExtraVddNodes(true),
+        "enumeration failure after a matching node fails removal");
+
+  g_device_mode = TestDeviceMode::kRemoveFailure;
+  g_remove_calls = 0;
+  Check(!RemoveExtraVddNodes(true),
+        "DIF_REMOVE failure propagates to the installer");
+  Check(g_remove_calls == 1,
+        "DIF_REMOVE fixture observed the requested node removal");
+  g_device_mode = TestDeviceMode::kEmpty;
 }
 
 }  // namespace
 
 int wmain() {
+  g_test_privacy_mutex = CreateMutexW(
+      nullptr, FALSE, kPrivacyDisplayMutexName);
+  Require(g_test_privacy_mutex != nullptr,
+          "create isolated privacy mutex before guarded commands");
+  TestHardwareIdMustMatchExactly();
+  TestDeviceEnumerationResultsArePropagated();
+  TestDeviceRemovalFailuresArePropagated();
+  TestOwnerCleanupKeepsRetryStateUntilRecovery();
+  TestStopKeepsRetryingUntilOwnerCleanupSucceeds();
   TestPendingPrivacyRejectsDisable();
+  TestPrivacyMutexBusyRejectsDeviceCommand();
   TestDelayedReader("OK installed=1 enabled=1 started=1\n");
   TestDelayedReader("OK enabled=1\n");
   TestDelayedReader("OK enabled=0\n");
@@ -260,5 +523,6 @@ int wmain() {
   TestStoppedOrClosedClient();
   std::printf("vdd_pipe_stop_test=%s;checks=%d;failures=%d\n",
               g_failures ? "fail" : "pass", g_checks, g_failures);
+  CloseHandle(g_test_privacy_mutex);
   return g_failures ? 1 : 0;
 }

@@ -13,6 +13,7 @@ class ScreenDisplay {
     this.y = 0,
     this.primary = false,
     this.active = false,
+    this.stableId,
   });
 
   /// Platform display identifier (non-negative integer; encoded as u16 on wire).
@@ -42,6 +43,10 @@ class ScreenDisplay {
   /// Whether this display currently hosts the active BaoCode window.
   final bool active;
 
+  /// Optional platform monitor identity, stable across display enumeration.
+  /// Kept local to the host; it is not sent to remote peers.
+  final String? stableId;
+
   double get aspectRatio => height > 0 ? width / height : 16 / 9;
 
   factory ScreenDisplay.fromMap(Map<Object?, Object?> map) {
@@ -55,6 +60,7 @@ class ScreenDisplay {
       y: (map['y'] as num?)?.toInt() ?? 0,
       primary: map['primary'] as bool? ?? false,
       active: map['active'] as bool? ?? false,
+      stableId: map['stableId'] as String?,
     );
   }
 
@@ -80,6 +86,7 @@ class ScreenDisplay {
     int? y,
     bool? primary,
     bool? active,
+    String? stableId,
   }) {
     return ScreenDisplay(
       id: id ?? this.id,
@@ -91,6 +98,7 @@ class ScreenDisplay {
       y: y ?? this.y,
       primary: primary ?? this.primary,
       active: active ?? this.active,
+      stableId: stableId ?? this.stableId,
     );
   }
 
@@ -105,11 +113,12 @@ class ScreenDisplay {
       other.x == x &&
       other.y == y &&
       other.primary == primary &&
-      other.active == active;
+      other.active == active &&
+      other.stableId == stableId;
 
   @override
   int get hashCode =>
-      Object.hash(id, name, width, height, scale, x, y, primary, active);
+      Object.hash(id, name, width, height, scale, x, y, primary, active, stableId);
 
   @override
   String toString() =>

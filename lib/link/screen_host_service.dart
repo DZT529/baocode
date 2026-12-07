@@ -88,10 +88,14 @@ class ScreenHostService extends ChangeNotifier {
   bool _virtualDisplayBusy = false;
   String? _virtualDisplayError;
   bool _virtualDisplayOwned = false;
+  int _virtualDisplayDisableFailures = 0;
   Timer? _virtualDisplayDisableTimer;
-  final Map<int, ({int width, int height})> _savedResolutions = {};
+  final Map<int, ({int width, int height, String? stableId})> _savedResolutions = {};
   bool _disposed = false;
   int _generation = 0;
+  Future<void> _channelSetupQueue = Future<void>.value();
+  Future<void> _resolutionQueue = Future<void>.value();
+  Future<void> _captureMutationQueue = Future<void>.value();
 
   _ActiveScreenSession? _activeSession;
 
@@ -182,6 +186,9 @@ class ScreenHostService extends ChangeNotifier {
     } else if (changed && _activeSession != null) {
       _activeSession!.onPermissionsOrPolicyChanged();
     }
+    if (prevAutoVdd && !_autoVirtualDisplay && _activeSession == null) {
+      _scheduleVirtualDisplayDisable();
+    }
     if (changed) {
       _notify();
     }
@@ -233,9 +240,21 @@ class ScreenHostService extends ChangeNotifier {
       if (_disposed) {
         return const VirtualDisplayActionResult(ok: false, error: 'disposed');
       }
-      final res = await host.installVirtualDisplay(
-        driverDir: extracted.driverDir,
-      );
+      final res = await _enqueueChannelSetup(() async {
+        if (_disposed) {
+          return const VirtualDisplayActionResult(
+            ok: false,
+            error: 'disposed',
+          );
+        }
+        if (_activeSession != null) {
+          return const VirtualDisplayActionResult(
+            ok: false,
+            error: 'screen_active',
+          );
+        }
+        return host.installVirtualDisplay(driverDir: extracted!.driverDir);
+      });
       if (_disposed) return res;
       if (!res.ok) {
         _virtualDisplayError = res.error ?? 'install_failed';
@@ -266,6 +285,9 @@ class ScreenHostService extends ChangeNotifier {
     if (_virtualDisplayBusy) {
       return const VirtualDisplayActionResult(ok: false, error: 'busy');
     }
+    if (_activeSession != null) {
+      return const VirtualDisplayActionResult(ok: false, error: 'screen_active');
+    }
     final host = _ensureHost();
     if (host == null) return VirtualDisplayActionResult.unsupported;
 
@@ -276,11 +298,28 @@ class ScreenHostService extends ChangeNotifier {
     try {
       _virtualDisplayDisableTimer?.cancel();
       _virtualDisplayDisableTimer = null;
-      _virtualDisplayOwned = false;
-      final res = await host.uninstallVirtualDisplay();
+      final res = await _enqueueChannelSetup(() async {
+        if (_disposed) {
+          return const VirtualDisplayActionResult(
+            ok: false,
+            error: 'disposed',
+          );
+        }
+        if (_activeSession != null) {
+          return const VirtualDisplayActionResult(
+            ok: false,
+            error: 'screen_active',
+          );
+        }
+        return host.uninstallVirtualDisplay();
+      });
       if (_disposed) return res;
       if (!res.ok) {
         _virtualDisplayError = res.error ?? 'uninstall_failed';
+        if (_virtualDisplayOwned) _scheduleVirtualDisplayDisable();
+      } else {
+        _virtualDisplayOwned = false;
+        _virtualDisplayDisableFailures = 0;
       }
       await refreshVirtualDisplayStatus();
       return res;
@@ -428,14 +467,27 @@ class ScreenHostService extends ChangeNotifier {
     if (host == null) {
       return {'displayId': displayId ?? 0, 'modes': const <Object?>[]};
     }
-    var targetId = displayId ?? _activeSession?.activeDisplay.id;
-    if (targetId == null) {
-      final displays = await host.listDisplays();
-      if (displays.isEmpty) {
-        return {'displayId': 0, 'modes': const <Object?>[]};
-      }
-      targetId = _pickDisplay(displays, null).id;
+    final requestedId = displayId ?? _activeSession?.activeDisplay.id;
+    final displays = await host.listDisplays();
+    if (displays.isEmpty) {
+      return {
+        'displayId': requestedId ?? 0,
+        'modes': const <Object?>[],
+        if (requestedId != null) 'ok': false,
+      };
     }
+    final targetDisplay = requestedId == null
+        ? _pickDisplay(displays, null)
+        : _findDisplay(displays, requestedId);
+    if (targetDisplay == null) {
+      return {
+        'displayId': requestedId,
+        'modes': const <Object?>[],
+        'ok': false,
+        'error': 'display_changed',
+      };
+    }
+    final targetId = targetDisplay.id;
     final modes = await host.listDisplayModes(targetId);
     return {
       'displayId': targetId,
@@ -450,7 +502,25 @@ class ScreenHostService extends ChangeNotifier {
     int? displayId,
     required int width,
     required int height,
+  }) {
+    if (_disposed) {
+      return Future.value({'ok': false, 'error': 'disposed'});
+    }
+    return _enqueueResolutionOperation(
+      () => _setDisplayResolution(
+        displayId: displayId,
+        width: width,
+        height: height,
+      ),
+    );
+  }
+
+  Future<Map<String, Object?>> _setDisplayResolution({
+    int? displayId,
+    required int width,
+    required int height,
   }) async {
+    if (_disposed) return {'ok': false, 'error': 'disposed'};
     if (!allowControl) {
       throw const LinkRemoteException(
         'disabled',
@@ -463,22 +533,36 @@ class ScreenHostService extends ChangeNotifier {
     final host = _ensureHost();
     if (host == null) return {'ok': false};
 
-    var targetId = displayId ?? _activeSession?.activeDisplay.id;
-    ScreenDisplay? targetDisplay = _activeSession?.activeDisplay;
-    if (targetId == null || targetDisplay?.id != targetId) {
-      final displays = await host.listDisplays();
-      if (displays.isEmpty) return {'ok': false};
-      targetDisplay = _pickDisplay(displays, targetId);
-      targetId = targetDisplay.id;
+    final requestedId = displayId ?? _activeSession?.activeDisplay.id;
+    final displays = await host.listDisplays();
+    if (_disposed) return {'ok': false, 'error': 'disposed'};
+    if (displays.isEmpty) {
+      return {
+        'ok': false,
+        'displayId': ?requestedId,
+        'error': 'display_changed',
+      };
     }
+    final targetDisplay = requestedId == null
+        ? _pickDisplay(displays, null)
+        : _findDisplay(displays, requestedId);
+    if (targetDisplay == null) {
+      return {
+        'ok': false,
+        'displayId': requestedId,
+        'error': 'display_changed',
+      };
+    }
+    final targetId = targetDisplay.id;
 
     // Record the original resolution of physical (non-auto-VDD) monitors before
     // the first remote change so we can restore it on disconnect/dispose.
     var savedHere = false;
     if (!_virtualDisplayOwned && !_savedResolutions.containsKey(targetId)) {
-      int origW = targetDisplay?.width ?? 0;
-      int origH = targetDisplay?.height ?? 0;
+      int origW = targetDisplay.width;
+      int origH = targetDisplay.height;
       final modes = await host.listDisplayModes(targetId);
+      if (_disposed) return {'ok': false, 'error': 'disposed'};
       for (final m in modes) {
         if (m.current && m.width > 0 && m.height > 0) {
           origW = m.width;
@@ -487,9 +571,25 @@ class ScreenHostService extends ChangeNotifier {
         }
       }
       if (origW > 0 && origH > 0 && (origW != width || origH != height)) {
-        _savedResolutions[targetId] = (width: origW, height: origH);
+        if (targetDisplay.stableId?.isNotEmpty != true) {
+          return {
+            'ok': false,
+            'displayId': targetId,
+            'error': 'display_identity_unavailable',
+          };
+        }
+        _savedResolutions[targetId] = (
+          width: origW,
+          height: origH,
+          stableId: targetDisplay.stableId,
+        );
         savedHere = true;
       }
+    }
+
+    if (_disposed) {
+      if (savedHere) _savedResolutions.remove(targetId);
+      return {'ok': false, 'error': 'disposed'};
     }
 
     final ok = await host.setDisplayResolution(
@@ -509,8 +609,17 @@ class ScreenHostService extends ChangeNotifier {
       if (resolutionSettleDelay > Duration.zero) {
         await Future<void>.delayed(resolutionSettleDelay);
       }
-      if (!_disposed && identical(_activeSession, activeSession)) {
-        await activeSession.reloadAfterResolutionChange();
+      if (!_disposed &&
+          identical(_activeSession, activeSession) &&
+          !activeSession.isClosed) {
+        final reloaded = await activeSession.reloadAfterResolutionChange();
+        if (!reloaded) {
+          return {
+            'ok': false,
+            'displayId': targetId,
+            'error': 'capture_restart_failed',
+          };
+        }
       }
     }
 
@@ -536,11 +645,47 @@ class ScreenHostService extends ChangeNotifier {
         'Remote screen viewing is disabled on desktop',
       );
     }
+    if (_virtualDisplayBusy) {
+      throw const LinkRemoteException(
+        'busy',
+        'A virtual display operation is in progress',
+      );
+    }
     final host = _ensureHost();
     if (host == null) {
       throw const LinkRemoteException(
         'unsupported',
         'Remote screen capture is not available on this platform',
+      );
+    }
+
+    final myGeneration = ++_generation;
+    _virtualDisplayDisableTimer?.cancel();
+    _virtualDisplayDisableTimer = null;
+    return _enqueueChannelSetup(
+      () => _handleChannelSetup(
+        peer,
+        deviceName,
+        params,
+        channel,
+        host,
+        myGeneration,
+      ),
+    );
+  }
+
+  Future<Map<String, Object?>> _handleChannelSetup(
+    LinkPeer peer,
+    String deviceName,
+    Map<String, Object?> params,
+    LinkChannel channel,
+    BaoScreenHost host,
+    int myGeneration,
+  ) async {
+    if (_disposed || !_allowView) {
+      throw const LinkRemoteException(
+        'disabled',
+        'Remote screen viewing is disabled on desktop',
       );
     }
 
@@ -562,48 +707,72 @@ class ScreenHostService extends ChangeNotifier {
       );
     }
 
-    _virtualDisplayDisableTimer?.cancel();
-    _virtualDisplayDisableTimer = null;
-
     var displays = await host.listDisplays();
+    if (_disposed ||
+        myGeneration != _generation ||
+        channel.isClosed ||
+        peer.isClosed) {
+      throw const LinkRemoteException(
+        'cancelled',
+        'Remote screen session was cancelled',
+      );
+    }
     var activatedVddThisCall = false;
+    var captureAttempted = false;
+    try {
     if (displays.isEmpty && _autoVirtualDisplay) {
       final vdd = await refreshVirtualDisplayStatus();
       if (vdd.readyForAutoToggle) {
         final enableRes = await host.setVirtualDisplayEnabled(true);
         if (enableRes.ok) {
           _virtualDisplayOwned = true;
+          _virtualDisplayDisableFailures = 0;
           activatedVddThisCall = true;
           displays = await _waitForDisplays(host);
-          if (displays.isEmpty) {
-            await _disableOwnedVirtualDisplayNow(host);
-            activatedVddThisCall = false;
-          } else {
+          if (displays.isNotEmpty) {
             unawaited(refreshVirtualDisplayStatus());
           }
         }
       }
     }
+    if (_disposed ||
+        myGeneration != _generation ||
+        channel.isClosed ||
+        peer.isClosed) {
+      throw const LinkRemoteException(
+        'cancelled',
+        'Remote screen session was cancelled',
+      );
+    }
     if (displays.isEmpty) {
       throw const LinkRemoteException('noDisplay', 'No displays available');
     }
     final requestedDisplay = params['displayId'] ?? params['display'];
-    final selected = _pickDisplay(displays, requestedDisplay);
-
-    final myGeneration = ++_generation;
     await _closeActiveSession();
+    // Closing a session may restore a physical mode or finish a privacy/VDD
+    // transition. Wait for that work, then resolve the phone's selection from
+    // the current topology instead of reusing an id from before teardown.
+    await _resolutionQueue;
+    displays = await host.listDisplays();
 
     if (_disposed ||
         myGeneration != _generation ||
         channel.isClosed ||
         peer.isClosed ||
         !_allowView) {
-      if (activatedVddThisCall && _activeSession == null) {
-        await _disableOwnedVirtualDisplayNow(host);
-      }
       throw const LinkRemoteException(
         'cancelled',
         'Remote screen session was cancelled',
+      );
+    }
+    if (displays.isEmpty) {
+      throw const LinkRemoteException('noDisplay', 'No displays available');
+    }
+    final selected = _selectRequestedDisplay(displays, requestedDisplay);
+    if (selected == null) {
+      throw const LinkRemoteException(
+        'display_changed',
+        'The requested display is no longer available',
       );
     }
 
@@ -622,17 +791,24 @@ class ScreenHostService extends ChangeNotifier {
     }
 
     final profile = rateController.currentProfile;
-    final capture = await host.startCapture(
-      displayId: selected.id,
-      maxWidth: profile.maxWidth,
-      maxHeight: profile.maxHeight,
-      fps: profile.fps,
-      bitrateKbps: profile.bitrateKbps,
+    captureAttempted = true;
+    final capture = await _enqueueCaptureMutation(
+      () => host.startCapture(
+        displayId: selected.id,
+        maxWidth: profile.maxWidth,
+        maxHeight: profile.maxHeight,
+        fps: profile.fps,
+        bitrateKbps: profile.bitrateKbps,
+      ),
     );
 
     if (!capture.ok) {
-      if (activatedVddThisCall && _activeSession == null) {
-        await _disableOwnedVirtualDisplayNow(host);
+      if (capture.error == 'capture_denied_170') {
+        throw const LinkRemoteException(
+          'busy',
+          'Screen privacy mode is busy or display restoration is pending. '
+          'Wait for restoration, then reconnect (capture_denied_170).',
+        );
       }
       throw LinkRemoteException(
         'failed',
@@ -642,22 +818,23 @@ class ScreenHostService extends ChangeNotifier {
 
     // Native capture can change the display topology (for example, privacy
     // mode switches from a physical monitor to its virtual display).
-    final captureDisplays = await host.listDisplays();
-    if (captureDisplays.isNotEmpty) displays = captureDisplays;
-    final activeDisplay = _pickDisplay(
-      displays,
-      capture.displayId ?? selected.id,
-    );
+    displays = await host.listDisplays();
+    final activeDisplay = capture.displayId != null
+        ? _findDisplay(displays, capture.displayId!)
+        : _matchDisplay(displays, selected) ??
+              (displays.length == 1 ? displays.single : null);
+    if (activeDisplay == null) {
+      throw const LinkRemoteException(
+        'display_changed',
+        'The captured display is no longer available',
+      );
+    }
 
     if (_disposed ||
         myGeneration != _generation ||
         channel.isClosed ||
         peer.isClosed ||
         !_allowView) {
-      await host.stopCapture();
-      if (activatedVddThisCall && _activeSession == null) {
-        await _disableOwnedVirtualDisplayNow(host);
-      }
       throw const LinkRemoteException(
         'cancelled',
         'Remote screen session was superseded',
@@ -676,14 +853,16 @@ class ScreenHostService extends ChangeNotifier {
       initialHeight: capture.height,
       rateController: rateController,
     );
+    if (_virtualDisplayOwned) _virtualDisplayDisableFailures = 0;
     _activeSession = session;
     session.start();
     _syncBanner(session);
     _notify();
-
-    // Queued behind the channel's handshake-ready gate so it is delivered as
-    // the first binary packet right after the JSON reply below.
-    session.sendStatus();
+    // The initial status is sent only after the channel handshake completes.
+    // Keep this work out of the handler so sendRaw cannot wait on its own
+    // handshake; frames remain gated until status is written and a fresh IDR
+    // is requested.
+    session.startInitialStream();
 
     return {
       'ok': true,
@@ -696,6 +875,22 @@ class ScreenHostService extends ChangeNotifier {
       'displays': [for (final d in displays) d.toJson()],
       'permissions': perms.toJson(),
     };
+    } on Object {
+      final session = _activeSession;
+      if (session?.channel == channel) {
+        await session!.close();
+      } else if (captureAttempted) {
+        try {
+          await _enqueueCaptureMutation(host.stopCapture);
+        } on Object {
+          // Preserve the original setup error; native teardown is best effort.
+        }
+      }
+      if (activatedVddThisCall && _activeSession == null) {
+        await _disableOwnedVirtualDisplayNow(host);
+      }
+      rethrow;
+    }
   }
 
   /// Immediately terminates any active remote screen session, stops capture,
@@ -758,16 +953,37 @@ class ScreenHostService extends ChangeNotifier {
   }
 
   Future<void> _restoreSavedResolutions(BaoScreenHost host) async {
+    await _enqueueResolutionOperation(
+      () => _restoreSavedResolutionsNow(host),
+    );
+  }
+
+  Future<void> _restoreSavedResolutionsNow(BaoScreenHost host) async {
     if (_savedResolutions.isEmpty) return;
-    final entries = Map<int, ({int width, int height})>.of(_savedResolutions);
-    _savedResolutions.clear();
+    final entries = Map<int, ({int width, int height, String? stableId})>.of(
+      _savedResolutions,
+    );
     for (final entry in entries.entries) {
       try {
-        await host.setDisplayResolution(
-          displayId: entry.key,
+        final displays = await host.listDisplays();
+        final stableId = entry.value.stableId;
+        if (stableId == null || stableId.isEmpty) continue;
+        final matches = displays
+            .where((display) => display.stableId == stableId)
+            .toList();
+        // A re-enumeration can change the temporary numeric id. Only restore
+        // when the saved identity is still present exactly once; never apply
+        // the old id to an unrelated monitor.
+        if (matches.length != 1) continue;
+        final targetId = matches.single.id;
+        final restored = await host.setDisplayResolution(
+          displayId: targetId,
           width: entry.value.width,
           height: entry.value.height,
         );
+        if (restored && _savedResolutions[entry.key] == entry.value) {
+          _savedResolutions.remove(entry.key);
+        }
       } on Object {
         // Best-effort restore on teardown.
       }
@@ -792,7 +1008,14 @@ class ScreenHostService extends ChangeNotifier {
       if (_disposed || _activeSession != null || !_virtualDisplayOwned) return;
       final host = _host;
       if (host != null) {
-        unawaited(_disableOwnedVirtualDisplayNow(host));
+        unawaited(
+          _enqueueChannelSetup<void>(() async {
+            if (_disposed || _activeSession != null || !_virtualDisplayOwned) {
+              return;
+            }
+            await _disableOwnedVirtualDisplayNow(host);
+          }),
+        );
       }
     });
   }
@@ -801,11 +1024,91 @@ class ScreenHostService extends ChangeNotifier {
     _virtualDisplayDisableTimer?.cancel();
     _virtualDisplayDisableTimer = null;
     if (!_virtualDisplayOwned) return;
-    _virtualDisplayOwned = false;
-    await host.setVirtualDisplayEnabled(false);
-    if (!_disposed) {
-      unawaited(refreshVirtualDisplayStatus());
+    try {
+      final result = await host.setVirtualDisplayEnabled(false);
+      if (!_disposed) {
+        if (result.ok) {
+          _virtualDisplayOwned = false;
+          _virtualDisplayDisableFailures = 0;
+          _virtualDisplayError = null;
+        } else {
+          _virtualDisplayDisableFailures++;
+          _virtualDisplayError = result.error ?? 'disable_failed';
+        }
+        unawaited(refreshVirtualDisplayStatus());
+        _notify();
+        if (!result.ok && _virtualDisplayDisableFailures < 3) {
+          _scheduleVirtualDisplayDisable();
+        }
+      }
+    } on Object catch (error) {
+      if (!_disposed) {
+        _virtualDisplayDisableFailures++;
+        _virtualDisplayError = '$error';
+        _notify();
+        if (_virtualDisplayDisableFailures < 3) {
+          _scheduleVirtualDisplayDisable();
+        }
+      }
     }
+  }
+
+  Future<void> _disableVirtualDisplayDuringDispose(
+    BaoScreenHost host,
+  ) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final result = await host.setVirtualDisplayEnabled(false);
+        if (result.ok) return;
+      } on Object {
+        // Shutdown cleanup gets a few bounded retries before releasing host.
+      }
+      if (attempt < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    }
+  }
+
+  Future<T> _enqueueChannelSetup<T>(Future<T> Function() operation) {
+    final previous = _channelSetupQueue;
+    final done = Completer<void>();
+    _channelSetupQueue = done.future;
+    return (() async {
+      await previous;
+      try {
+        return await operation();
+      } finally {
+        done.complete();
+      }
+    })();
+  }
+
+  Future<T> _enqueueResolutionOperation<T>(Future<T> Function() operation) {
+    final previous = _resolutionQueue;
+    final done = Completer<void>();
+    _resolutionQueue = done.future;
+    return (() async {
+      await previous;
+      try {
+        return await operation();
+      } finally {
+        done.complete();
+      }
+    })();
+  }
+
+  Future<T> _enqueueCaptureMutation<T>(Future<T> Function() operation) {
+    final previous = _captureMutationQueue;
+    final done = Completer<void>();
+    _captureMutationQueue = done.future;
+    return (() async {
+      await previous;
+      try {
+        return await operation();
+      } finally {
+        done.complete();
+      }
+    })();
   }
 
   void _notify() {
@@ -834,6 +1137,41 @@ class ScreenHostService extends ChangeNotifier {
       if (d.primary) return d;
     }
     return displays.first;
+  }
+
+  static ScreenDisplay? _selectRequestedDisplay(
+    List<ScreenDisplay> displays,
+    Object? requested,
+  ) {
+    if (requested == null || requested == 'active') {
+      return _pickDisplay(displays, null);
+    }
+    final id = switch (requested) {
+      num value => value.toInt(),
+      String value => int.tryParse(value),
+      _ => null,
+    };
+    if (id == null) return null;
+    return _findDisplay(displays, id);
+  }
+
+  static ScreenDisplay? _findDisplay(List<ScreenDisplay> displays, int id) {
+    for (final display in displays) {
+      if (display.id == id) return display;
+    }
+    return null;
+  }
+
+  static ScreenDisplay? _matchDisplay(
+    List<ScreenDisplay> displays,
+    ScreenDisplay previous,
+  ) {
+    final stableId = previous.stableId;
+    if (stableId == null || stableId.isEmpty) return null;
+    final matches = displays
+        .where((display) => display.stableId == stableId)
+        .toList();
+    return matches.length == 1 ? matches.single : null;
   }
 
   static ScreenLinkPath _toScreenLinkPath(LinkPathKind kind) => switch (kind) {
@@ -874,46 +1212,29 @@ class ScreenHostService extends ChangeNotifier {
     _generation++;
     _virtualDisplayDisableTimer?.cancel();
     _virtualDisplayDisableTimer = null;
-    final disableVdd = _virtualDisplayOwned;
-    _virtualDisplayOwned = false;
-    final savedResolutions = Map<int, ({int width, int height})>.of(
-      _savedResolutions,
-    );
-    _savedResolutions.clear();
+    final channelSetupQueue = _channelSetupQueue;
+    final resolutionQueue = _resolutionQueue;
     final session = _activeSession;
     _activeSession = null;
     _activeBanner.value = null;
-    if (session != null) {
-      unawaited(session.close());
-    }
     final host = _host;
     if (host != null) {
-      if (disableVdd) {
-        unawaited(host.setVirtualDisplayEnabled(false));
-      } else if (savedResolutions.isNotEmpty) {
-        unawaited(() async {
-          for (final entry in savedResolutions.entries) {
-            try {
-              await host.setDisplayResolution(
-                displayId: entry.key,
-                width: entry.value.width,
-                height: entry.value.height,
-              );
-            } on Object {
-              // Best-effort restore on dispose.
-            }
+      unawaited(() async {
+        try {
+          await channelSetupQueue;
+          if (session != null) await session.close();
+          await resolutionQueue;
+          if (_virtualDisplayOwned) {
+            await _disableVirtualDisplayDuringDispose(host);
+          } else {
+            await _restoreSavedResolutionsNow(host);
           }
-          if (_ownsHost) {
-            await host.dispose();
-          }
-        }());
-        _activeBanner.dispose();
-        super.dispose();
-        return;
-      }
-      if (_ownsHost) {
-        unawaited(host.dispose());
-      }
+        } finally {
+          if (_ownsHost) await host.dispose();
+        }
+      }());
+    } else if (session != null) {
+      unawaited(session.close());
     }
     _activeBanner.dispose();
     super.dispose();
@@ -921,6 +1242,9 @@ class ScreenHostService extends ChangeNotifier {
 }
 
 class _ActiveScreenSession {
+  static const _initialIdrRetryInterval = Duration(milliseconds: 250);
+  static const _maxInitialIdrRetries = 12;
+
   _ActiveScreenSession({
     required this.service,
     required this.host,
@@ -957,7 +1281,15 @@ class _ActiveScreenSession {
   bool _idrRequestedWhileIdle = false;
   bool _localInputActive = false;
   bool _switchingDisplay = false;
-  bool _awaitingCaptureIdr = false;
+  bool _awaitingCaptureIdr = true;
+  bool _initialStatusSent = false;
+  bool _startupStatusPending = false;
+  bool _startupLockedStatus = false;
+  Timer? _initialIdrRetryTimer;
+  int _initialIdrRetryCount = 0;
+  bool _initialIdrRequestInFlight = false;
+  int? _initialFrameSeq;
+  bool _initialFrameAcked = false;
   bool _closed = false;
   Future<void>? _closing;
   Future<void> _clientConfigQueue = Future<void>.value();
@@ -968,6 +1300,8 @@ class _ActiveScreenSession {
   final Stopwatch _clock = Stopwatch()..start();
 
   bool get localInputActive => _localInputActive;
+
+  bool get isClosed => _closed;
 
   bool get canControlNow =>
       service.allowView &&
@@ -993,6 +1327,78 @@ class _ActiveScreenSession {
     unawaited(peer.done.then((_) => close()));
   }
 
+  void startInitialStream() {
+    unawaited(_startInitialStream());
+  }
+
+  Future<void> _startInitialStream() async {
+    try {
+      await sendInitialStatus();
+      if (_closed) return;
+      _startInitialIdrRetryWindow();
+      final initialIdrRequested = await _requestInitialIdr();
+      if (!initialIdrRequested) {
+        await close();
+        return;
+      }
+    } on Object {
+      await close();
+    }
+  }
+
+  void _startInitialIdrRetryWindow() {
+    if (_closed) return;
+    _initialIdrRetryTimer?.cancel();
+    _initialIdrRetryCount = 0;
+    _initialFrameSeq = null;
+    _initialFrameAcked = false;
+    _initialIdrRetryTimer = Timer.periodic(
+      _initialIdrRetryInterval,
+      (_) => _retryInitialIdrIfNeeded(),
+    );
+  }
+
+  void _retryInitialIdrIfNeeded() {
+    if (_closed || _initialFrameAcked) {
+      _initialIdrRetryTimer?.cancel();
+      _initialIdrRetryTimer = null;
+      return;
+    }
+    if (_initialIdrRetryCount >= _maxInitialIdrRetries) {
+      _initialIdrRetryTimer?.cancel();
+      _initialIdrRetryTimer = null;
+      // A stream that never produces a keyframe cannot recover by waiting
+      // indefinitely. Close the dead session so the phone can reconnect and
+      // run display discovery/capture setup again.
+      if (!_closed) unawaited(close());
+      return;
+    }
+    _initialIdrRetryCount++;
+    if (_initialIdrRequestInFlight) return;
+    unawaited(() async {
+      if (!await _requestInitialIdr() && !_closed) {
+        await close();
+      }
+    }());
+  }
+
+  Future<bool> _requestInitialIdr() async {
+    if (_closed || _initialIdrRequestInFlight) return false;
+    _initialIdrRequestInFlight = true;
+    try {
+      return await service._enqueueCaptureMutation(
+        () async {
+          if (_closed) return false;
+          return host.updateCapture(forceIdr: true);
+        },
+      );
+    } on Object {
+      return false;
+    } finally {
+      _initialIdrRequestInFlight = false;
+    }
+  }
+
   void _onLocalInputYieldChanged(bool active) {
     if (_closed || _localInputActive == active) return;
     _localInputActive = active;
@@ -1014,7 +1420,7 @@ class _ActiveScreenSession {
   }
 
   void _onFrame(EncodedVideoFrame frame) {
-    if (_closed || _switchingDisplay) return;
+    if (_closed || _switchingDisplay || !_initialStatusSent) return;
     if (_awaitingCaptureIdr) {
       if (!frame.isIdr) return;
       _awaitingCaptureIdr = false;
@@ -1025,7 +1431,11 @@ class _ActiveScreenSession {
           !rateController.isBusy &&
           !_idrRequestedWhileIdle) {
         _idrRequestedWhileIdle = true;
-        unawaited(host.updateCapture(forceIdr: true));
+        unawaited(
+          service._enqueueCaptureMutation(
+            () => host.updateCapture(forceIdr: true),
+          ),
+        );
       }
       return;
     }
@@ -1046,6 +1456,9 @@ class _ActiveScreenSession {
       extraFlags: extraFlags,
     );
     final bytes = ScreenProtocol.encode(packet);
+    if (_initialFrameSeq == null && frame.isIdr) {
+      _initialFrameSeq = seq;
+    }
     final sendWatch = Stopwatch()..start();
 
     unawaited(
@@ -1068,7 +1481,11 @@ class _ActiveScreenSession {
                 unawaited(close());
               } else if (!rateController.isBusy && !_idrRequestedWhileIdle) {
                 _idrRequestedWhileIdle = true;
-                unawaited(host.updateCapture(forceIdr: true));
+                unawaited(
+                  service._enqueueCaptureMutation(
+                    () => host.updateCapture(forceIdr: true),
+                  ),
+                );
               }
             },
           ),
@@ -1107,6 +1524,13 @@ class _ActiveScreenSession {
             ? null
             : (_clock.elapsedMilliseconds - sentAt).clamp(0, 60000);
         rateController.onAck(lastDecodedSeq: lastDecodedSeq, rttMs: rttMs);
+        final initialSeq = _initialFrameSeq;
+        if (!_initialFrameAcked && initialSeq != null &&
+            lastDecodedSeq >= initialSeq) {
+          _initialFrameAcked = true;
+          _initialIdrRetryTimer?.cancel();
+          _initialIdrRetryTimer = null;
+        }
       case VideoFramePacket():
       case StatusJsonPacket():
         break;
@@ -1145,16 +1569,22 @@ class _ActiveScreenSession {
       // startCapture reports that actual target; updateCapture only returns a
       // bool. Do not relabel old frames while waiting for the new target.
       if (!await _restartCapture(requestedDisplay)) {
-        if (!_closed) sendStatus();
+        // Windows stops the current native capture before attempting a
+        // display restart. If that restart fails, this session no longer has
+        // a live stream to report; close it so the client reconnects through
+        // the normal display discovery and recovery path.
+        await close();
         return;
       }
     } else {
-      final updated = await host.updateCapture(
-        maxWidth: profile.maxWidth,
-        maxHeight: profile.maxHeight,
-        fps: profile.fps,
-        bitrateKbps: profile.bitrateKbps,
-        forceIdr: adj.forceIdr || config.forceIdr,
+      final updated = await service._enqueueCaptureMutation(
+        () => host.updateCapture(
+          maxWidth: profile.maxWidth,
+          maxHeight: profile.maxHeight,
+          fps: profile.fps,
+          bitrateKbps: profile.bitrateKbps,
+          forceIdr: adj.forceIdr || config.forceIdr,
+        ),
       );
       if (!updated) {
         if (!_closed) sendStatus();
@@ -1169,24 +1599,38 @@ class _ActiveScreenSession {
 
   /// Refreshes display metadata and restarts native capture after an OS
   /// resolution change so the encoder and mobile aspect ratio update cleanly.
-  Future<void> reloadAfterResolutionChange() =>
-      _queueCaptureChange(_reloadAfterResolutionChange);
+  Future<bool> reloadAfterResolutionChange() async {
+    var reloaded = false;
+    await _queueCaptureChange(() async {
+      reloaded = await _reloadAfterResolutionChange();
+    });
+    return reloaded;
+  }
 
-  Future<void> _reloadAfterResolutionChange() async {
-    if (_closed) return;
+  Future<bool> _reloadAfterResolutionChange() async {
+    if (_closed) return false;
     final refreshed = await host.listDisplays();
-    if (_closed) return;
-    if (refreshed.isNotEmpty) {
-      _displays = refreshed;
-      final matched = _findDisplay(_displays, activeDisplay.id);
-      if (matched != null) {
-        activeDisplay = matched;
-      }
+    if (_closed) return false;
+    if (refreshed.isEmpty) {
+      await close();
+      return false;
     }
-    await _restartCapture(activeDisplay);
-    if (_closed) return;
+    _displays = refreshed;
+    final matched = _matchDisplay(_displays, activeDisplay);
+    if (matched == null) {
+      await close();
+      return false;
+    }
+    activeDisplay = matched;
+    final restarted = await _restartCapture(activeDisplay);
+    if (!restarted) {
+      await close();
+      return false;
+    }
+    if (_closed) return false;
     service._syncBanner(this);
     sendStatus();
+    return true;
   }
 
   Future<bool> _restartCapture(ScreenDisplay requestedDisplay) async {
@@ -1194,21 +1638,24 @@ class _ActiveScreenSession {
     final profile = rateController.currentProfile;
     _switchingDisplay = true;
     try {
-      final capture = await host.startCapture(
-        displayId: requestedDisplay.id,
-        maxWidth: profile.maxWidth,
-        maxHeight: profile.maxHeight,
-        fps: profile.fps,
-        bitrateKbps: profile.bitrateKbps,
+      final capture = await service._enqueueCaptureMutation(
+        () => host.startCapture(
+          displayId: requestedDisplay.id,
+          maxWidth: profile.maxWidth,
+          maxHeight: profile.maxHeight,
+          fps: profile.fps,
+          bitrateKbps: profile.bitrateKbps,
+        ),
       );
       if (_closed || !capture.ok) return false;
       _displays = await host.listDisplays();
       if (_closed) return false;
       // An explicit native result must match exactly. A disappeared target
       // cannot be replaced with an arbitrary primary screen label.
-      final actualDisplay = capture.displayId == null && _displays.isNotEmpty
-          ? ScreenHostService._pickDisplay(_displays, requestedDisplay.id)
-          : _findDisplay(_displays, capture.displayId ?? requestedDisplay.id);
+      final actualDisplay = _findDisplay(
+        _displays,
+        capture.displayId ?? requestedDisplay.id,
+      );
       if (actualDisplay == null) {
         await close();
         return false;
@@ -1223,26 +1670,53 @@ class _ActiveScreenSession {
     }
     // The first keyframe may have arrived while refreshing display metadata.
     // Resume with a fresh keyframe so the phone can decode the new stream.
-    await host.updateCapture(forceIdr: true);
-    return !_closed;
+    final idrRequested = await service._enqueueCaptureMutation(
+      () => host.updateCapture(forceIdr: true),
+    );
+    return !_closed && idrRequested;
   }
 
   void _applyRateAdjustment(RateAdjustment adj) {
     if (_closed) return;
     final profile = adj.profile;
     unawaited(
-      host.updateCapture(
-        maxWidth: profile.maxWidth,
-        maxHeight: profile.maxHeight,
-        fps: profile.fps,
-        bitrateKbps: profile.bitrateKbps,
-        forceIdr: adj.forceIdr,
+      service._enqueueCaptureMutation(
+        () => host.updateCapture(
+          maxWidth: profile.maxWidth,
+          maxHeight: profile.maxHeight,
+          fps: profile.fps,
+          bitrateKbps: profile.bitrateKbps,
+          forceIdr: adj.forceIdr,
+        ),
       ),
     );
   }
 
+  Future<void> sendInitialStatus() async {
+    if (_closed || channel.isClosed) {
+      throw const LinkClosedException('closed before initial screen status');
+    }
+    await channel.sendRaw(_encodeStatus());
+    _initialStatusSent = true;
+    if (_startupStatusPending) {
+      final locked = _startupLockedStatus;
+      _startupStatusPending = false;
+      _startupLockedStatus = false;
+      sendStatus(locked: locked);
+    }
+  }
+
   void sendStatus({bool locked = false}) {
     if (_closed || channel.isClosed) return;
+    if (!_initialStatusSent) {
+      _startupStatusPending = true;
+      _startupLockedStatus = locked;
+      return;
+    }
+    unawaited(channel.sendRaw(_encodeStatus(locked: locked)).catchError((Object _) {}));
+  }
+
+  Uint8List _encodeStatus({bool locked = false}) {
     final status = ScreenHostStatus(
       displays: _displays,
       activeDisplay: activeDisplay.id,
@@ -1260,8 +1734,7 @@ class _ActiveScreenSession {
         height: _lastHeight > 0 ? _lastHeight : activeDisplay.height,
       ),
     );
-    final bytes = ScreenProtocol.encode(StatusJsonPacket(status: status));
-    unawaited(channel.sendRaw(bytes).catchError((Object _) {}));
+    return ScreenProtocol.encode(StatusJsonPacket(status: status));
   }
 
   Future<void> close() {
@@ -1276,6 +1749,8 @@ class _ActiveScreenSession {
       _incomingSub = null;
       _pathsSub = null;
       _localInputSub = null;
+      _initialIdrRetryTimer?.cancel();
+      _initialIdrRetryTimer = null;
       _localInputActive = false;
       unawaited(framesSub?.cancel());
       unawaited(incomingSub?.cancel());
@@ -1283,7 +1758,7 @@ class _ActiveScreenSession {
       unawaited(localInputSub?.cancel());
       unawaited(channel.close());
       try {
-        await host.stopCapture();
+        await service._enqueueCaptureMutation(host.stopCapture);
       } on Object {
         // Ignore teardown errors from native capture.
       }
@@ -1302,5 +1777,17 @@ class _ActiveScreenSession {
       if (d.id == id) return d;
     }
     return null;
+  }
+
+  static ScreenDisplay? _matchDisplay(
+    List<ScreenDisplay> displays,
+    ScreenDisplay previous,
+  ) {
+    final stableId = previous.stableId;
+    if (stableId == null || stableId.isEmpty) return null;
+    final matches = displays
+        .where((display) => display.stableId == stableId)
+        .toList();
+    return matches.length == 1 ? matches.single : null;
   }
 }

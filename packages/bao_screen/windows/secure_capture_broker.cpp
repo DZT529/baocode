@@ -23,6 +23,7 @@
 #include <cwchar>
 #include <memory>
 #include <iterator>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -119,7 +120,59 @@ struct PrivacyGuard {
   Handle mapping;
 };
 
+void ReleaseIdlePrivacyWorkerImage(PrivacyGuard* guard) {
+  // The image handle prevents replacement while its worker is running. Pending
+  // recovery owns the snapshot, not a worker executable that has already exited.
+  if (!guard->process) guard->worker_image.reset();
+}
+
 std::atomic<bool> g_privacy_active{false};
+std::mutex g_privacy_process_mutex;
+HANDLE g_privacy_process = nullptr;
+bool g_privacy_launch_pending = false;
+
+void BeginPrivacyProcessLaunch() {
+  std::lock_guard<std::mutex> lock(g_privacy_process_mutex);
+  g_privacy_launch_pending = true;
+  g_privacy_active.store(true, std::memory_order_release);
+}
+
+void EndPrivacyProcessLaunch() {
+  std::lock_guard<std::mutex> lock(g_privacy_process_mutex);
+  g_privacy_launch_pending = false;
+}
+
+bool TrackPrivacyProcess(HANDLE process) {
+  HANDLE duplicate = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(),
+                       &duplicate, SYNCHRONIZE, FALSE, 0)) {
+    EndPrivacyProcessLaunch();
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_privacy_process_mutex);
+  if (g_privacy_process) CloseHandle(g_privacy_process);
+  g_privacy_process = duplicate;
+  g_privacy_launch_pending = false;
+  return true;
+}
+
+void ClearTrackedPrivacyProcess() {
+  std::lock_guard<std::mutex> lock(g_privacy_process_mutex);
+  if (g_privacy_process) CloseHandle(g_privacy_process);
+  g_privacy_process = nullptr;
+  g_privacy_launch_pending = false;
+}
+
+bool RefreshPrivacyActivity(bool snapshot_exists) {
+  std::lock_guard<std::mutex> lock(g_privacy_process_mutex);
+  if (!snapshot_exists && !g_privacy_launch_pending && g_privacy_process &&
+      WaitForSingleObject(g_privacy_process, 0) == WAIT_OBJECT_0) {
+    CloseHandle(g_privacy_process);
+    g_privacy_process = nullptr;
+    g_privacy_active.store(false, std::memory_order_release);
+  }
+  return g_privacy_active.load(std::memory_order_acquire) || snapshot_exists;
+}
 
 DWORD ErrorOr(DWORD fallback) {
   const DWORD error = GetLastError();
@@ -759,21 +812,27 @@ DWORD LaunchPrivacy(Caller* caller, PrivacyGuard* guard, bool recovery,
   PROCESS_INFORMATION process = {};
   std::vector<wchar_t> mutable_command(command.begin(), command.end());
   mutable_command.push_back(L'\0');
-  if (!inspect) g_privacy_active = true;
+  if (!inspect) BeginPrivacyProcessLaunch();
   const BOOL created = CreateProcessAsUserW(primary.get(), executable.c_str(),
       mutable_command.data(), nullptr, nullptr, FALSE,
       CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, environment,
       directory.c_str(), &startup, &process);
   const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
   DestroyEnvironmentBlock(environment);
-  if (!created) return create_error;
+  if (!created) {
+    if (!inspect) EndPrivacyProcessLaunch();
+    return create_error;
+  }
   CloseHandle(process.hThread);
   guard->process.reset(process.hProcess);
   guard->host_pid = initial.host_pid;
   guard->session = initial.session;
   guard->owner = std::move(caller->process);
   guard->host_image = std::move(caller->image);
-  if (!inspect) g_privacy_active = true;
+  if (!inspect && !TrackPrivacyProcess(guard->process.get())) {
+    SetEvent(guard->stop.get());
+    return ErrorOr(ERROR_NOT_ENOUGH_MEMORY);
+  }
   HANDLE waits[] = {guard->ready.get(), guard->process.get()};
   const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 12000);
   PrivacyGuardState result;
@@ -781,6 +840,7 @@ DWORD LaunchPrivacy(Caller* caller, PrivacyGuard* guard, bool recovery,
     SetEvent(guard->stop.get());
     return wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_PROCESS_ABORTED;
   }
+  guard->owned_vdd = result.enabled_vdd != 0;
   if (result.error) return result.error;
   if (inspect) {
     if (!wmemchr(result.diagnostics, L'\0', std::size(result.diagnostics)))
@@ -803,6 +863,10 @@ bool HasPrivacySnapshot() {
 bool PrivacyRecoveryDue(const PrivacyGuard& guard, bool pending,
                         ULONGLONG now) {
   return pending && !guard.process && guard.recovery.Due(now);
+}
+
+bool HasPrivacyRecoveryWork(const PrivacyGuard& guard) {
+  return HasPrivacySnapshot() || guard.owned_vdd;
 }
 
 void LogPrivacyRecovery(const wchar_t* stage, const wchar_t* trigger,
@@ -852,11 +916,13 @@ DWORD FinishPrivacy(PrivacyGuard* guard, bool retry_recovery = false,
                         have_state ? state.restore_error : ERROR_INVALID_DATA,
                         error);
     guard->process.reset();
+    ReleaseIdlePrivacyWorkerImage(guard);
   }
   // A separate process recovers the flushed snapshot even if the guard itself
   // crashed. Pending state remains eligible after a failed process has exited,
   // with at most three spaced attempts until an explicit stop resets the budget.
-  if (PrivacyRecoveryDue(*guard, HasPrivacySnapshot(), GetTickCount64())) {
+  if (PrivacyRecoveryDue(*guard, HasPrivacyRecoveryWork(*guard),
+                         GetTickCount64())) {
     Caller recovery;
     recovery.identity.session = WTSGetActiveConsoleSessionId();
     PrivacyGuard replacement;
@@ -872,6 +938,7 @@ DWORD FinishPrivacy(PrivacyGuard* guard, bool retry_recovery = false,
     replacement.recovery.retry_after = GetTickCount64() + 1000;
     PrivacyGuardState state;
     const bool have_state = ReadPrivacyState(replacement, &state);
+    if (have_state) replacement.owned_vdd = state.enabled_vdd != 0;
     DWORD exit_code = STILL_ACTIVE;
     if (replacement.process &&
         !GetExitCodeProcess(replacement.process.get(), &exit_code))
@@ -881,11 +948,14 @@ DWORD FinishPrivacy(PrivacyGuard* guard, bool retry_recovery = false,
                         exit_code);
     *guard = std::move(replacement);
   }
-  if (!HasPrivacySnapshot()) {
-    g_privacy_active = false;
+  // LaunchPrivacy can open the image and then fail before creating a process.
+  ReleaseIdlePrivacyWorkerImage(guard);
+  if (!HasPrivacyRecoveryWork(*guard)) {
+    g_privacy_active.store(false, std::memory_order_release);
+    ClearTrackedPrivacyProcess();
     *guard = PrivacyGuard();
   } else {
-    g_privacy_active = true;
+    g_privacy_active.store(true, std::memory_order_release);
     if (!error) error = ERROR_BUSY;
   }
   return error;
@@ -927,7 +997,8 @@ bool Accept(HANDLE pipe, HANDLE stop, std::vector<Worker>* workers,
     PruneWorkers(workers);
     if ((privacy->process &&
          WaitForSingleObject(privacy->process.get(), 0) == WAIT_OBJECT_0) ||
-        PrivacyRecoveryDue(*privacy, HasPrivacySnapshot(), GetTickCount64()))
+        PrivacyRecoveryDue(*privacy, HasPrivacyRecoveryWork(*privacy),
+                           GetTickCount64()))
       FinishPrivacy(privacy, false, L"accept-maintenance");
     const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 250);
     if (wait == WAIT_OBJECT_0 + 1) {
@@ -947,8 +1018,13 @@ bool Accept(HANDLE pipe, HANDLE stop, std::vector<Worker>* workers,
 
 bool WaitForSecurePrivacyRestore() {
   const ULONGLONG deadline = GetTickCount64() + 15000;
-  while (g_privacy_active && GetTickCount64() < deadline) Sleep(50);
-  return !g_privacy_active && !HasPrivacySnapshot();
+  while (IsSecurePrivacyRestorePending() && GetTickCount64() < deadline)
+    Sleep(50);
+  return !IsSecurePrivacyRestorePending();
+}
+
+bool IsSecurePrivacyRestorePending() {
+  return RefreshPrivacyActivity(HasPrivacySnapshot());
 }
 
 DWORD AuthorizeSecureCaptureHost(const std::wstring& host_exe) {
@@ -996,15 +1072,45 @@ DWORD StageSecureCaptureServiceBinaries(const std::wstring& source_helper,
   return ERROR_SUCCESS;
 }
 
-void RemoveSecureCaptureServiceFiles() {
-  if (!IsAdministrator()) return;
+bool RemoveSecureCaptureServiceFiles() {
+  if (!IsAdministrator()) {
+    SetLastError(ERROR_ACCESS_DENIED);
+    return false;
+  }
   const std::wstring directory = ServiceDirectory();
-  if (directory.empty()) return;
+  if (directory.empty()) {
+    SetLastError(ERROR_PATH_NOT_FOUND);
+    return false;
+  }
+  const DWORD directory_attributes = GetFileAttributesW(directory.c_str());
+  if (directory_attributes == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return true;
+    SetLastError(error);
+    return false;
+  }
+  if (HasPrivacySnapshot()) {
+    SetLastError(ERROR_BUSY);
+    return false;
+  }
   for (const wchar_t* name : {kApprovalFile, kSecureCaptureWorkerFile,
                               kSecureCaptureHelperFile}) {
-    DeleteFileW((directory + L"\\" + name).c_str());
+    if (!DeleteFileW((directory + L"\\" + name).c_str())) {
+      const DWORD error = GetLastError();
+      if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+        SetLastError(error);
+        return false;
+      }
+    }
   }
-  RemoveDirectoryW(directory.c_str());
+  if (!RemoveDirectoryW(directory.c_str())) {
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+      SetLastError(error);
+      return false;
+    }
+  }
+  return true;
 }
 
 void RunSecureCaptureBroker(HANDLE stop_event) {
@@ -1048,7 +1154,7 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
           if (!reply.error_code)
             wcscpy_s(reply.frame_pipe, inspection.device_name.c_str());
         } else if (request.command == SecureCaptureCommand::kPrivacyStart) {
-          if (privacy.process || HasPrivacySnapshot()) {
+          if (privacy.process || HasPrivacyRecoveryWork(privacy)) {
             if (privacy.host_pid != caller.pid || privacy.device_name.empty() ||
                 !privacy.process ||
                 WaitForSingleObject(privacy.process.get(), 0) != WAIT_TIMEOUT)

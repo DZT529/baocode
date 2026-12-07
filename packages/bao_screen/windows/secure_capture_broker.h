@@ -16,10 +16,13 @@ inline constexpr wchar_t kSecureCaptureWorkerFile[] =
 DWORD AuthorizeSecureCaptureHost(const std::wstring& host_exe);
 DWORD StageSecureCaptureServiceBinaries(const std::wstring& source_helper,
                                         std::wstring* staged_helper);
-void RemoveSecureCaptureServiceFiles();
+bool RemoveSecureCaptureServiceFiles();
 
 // Owns its pipe and all processes it creates until stop_event is signalled.
 void RunSecureCaptureBroker(HANDLE stop_event);
+// A nonblocking state check for callers that already own the shared privacy
+// display mutex. It must not wait for the worker that owns that mutex.
+bool IsSecurePrivacyRestorePending();
 // The legacy VDD owner watchdog must not remove the display before the
 // independent privacy guard restores the physical monitor paths.
 bool WaitForSecurePrivacyRestore();
