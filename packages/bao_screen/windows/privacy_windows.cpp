@@ -312,6 +312,43 @@ bool MaximizedFrame(HWND window, const MONITORINFO& monitor, RECT* frame) {
   return true;
 }
 
+bool SavedMaximizedFrame(const WindowPlacementRecord& saved,
+                         const MONITORINFO& monitor, const RECT& system_frame) {
+  if (saved.placement.showCmd != SW_SHOWMAXIMIZED || !ValidRect(saved.screen_rect))
+    return false;
+  const RECT& frame = saved.screen_rect;
+  const RECT& work = monitor.rcWork;
+  // The restored physical workarea must still fit the saved maximum exactly,
+  // apart from the application's own choice of invisible resize borders.
+  // Small stale maximized frames and frames on a removed display are ineligible.
+  return frame.left <= work.left && frame.top <= work.top &&
+      frame.right >= work.right && frame.bottom >= work.bottom &&
+      frame.left >= system_frame.left && frame.top >= system_frame.top &&
+      frame.right <= system_frame.right && frame.bottom <= system_frame.bottom;
+}
+
+bool RestoredMaximizedFrame(HWND window, const WindowPlacementRecord& saved,
+                            const MONITORINFO& monitor, RECT* frame) {
+  if (!MaximizedFrame(window, monitor, frame)) return false;
+  // Custom-frame applications need not use the system's outside border. Keep
+  // their measured original frame, rather than converting it to another shape.
+  if (SavedMaximizedFrame(saved, monitor, *frame)) *frame = saved.screen_rect;
+  return true;
+}
+
+const MONITORINFO& PlacementMonitor(const WindowPlacementRecord& saved,
+                                    const RECT& normal_rect,
+                                    const std::vector<MONITORINFO>& monitors) {
+  if (saved.placement.showCmd == SW_SHOWMAXIMIZED && ValidRect(saved.screen_rect)) {
+    const auto& monitor = BestMonitor(saved.screen_rect, monitors);
+    RECT frame = {};
+    HWND window = reinterpret_cast<HWND>(static_cast<uintptr_t>(saved.window));
+    if (MaximizedFrame(window, monitor, &frame) &&
+        SavedMaximizedFrame(saved, monitor, frame)) return monitor;
+  }
+  return BestMonitor(normal_rect, monitors);
+}
+
 DWORD PlaceWindow(HWND window, DWORD session, const WindowPlacementRecord& saved,
                   const MONITORINFO& monitor, const RECT& normal_rect) {
   WINDOWPLACEMENT placement = saved.placement;
@@ -335,7 +372,7 @@ DWORD PlaceWindow(HWND window, DWORD session, const WindowPlacementRecord& saved
     // maximized frame. Move that frame explicitly without changing show state;
     // SetWindowPlacement below then restores its separate normal rectangle.
     RECT frame = {};
-    if (!MaximizedFrame(window, monitor, &frame)) return ERROR_CANCELLED;
+    if (!RestoredMaximizedFrame(window, saved, monitor, &frame)) return ERROR_CANCELLED;
     if (!SameWindow(window, session, saved)) return ERROR_CANCELLED;
     SetLastError(ERROR_SUCCESS);
     if (!SetWindowPos(window, nullptr, frame.left, frame.top,
@@ -368,7 +405,7 @@ bool PlacementMatches(HWND window, const WindowPlacementRecord& saved,
   if (!GetWindowRect(window, &frame)) return false;
   if (saved.placement.showCmd == SW_SHOWMAXIMIZED) {
     RECT expected = {};
-    return IsZoomed(window) && MaximizedFrame(window, monitor, &expected) &&
+    return IsZoomed(window) && RestoredMaximizedFrame(window, saved, monitor, &expected) &&
            EqualRect(&frame, &expected);
   }
   return !IsZoomed(window) && EqualRect(&frame, &target);
@@ -446,7 +483,7 @@ DWORD RestoreWindowList(const std::vector<WindowPlacementRecord>& records,
           --remaining;
           continue;
         }
-        const auto& monitor = BestMonitor(item.target, current_monitors);
+        const auto& monitor = PlacementMonitor(item.saved, item.target, current_monitors);
         if (item.attempts && PlacementMatches(window, item.saved, item.target, monitor)) {
           if (!item.matched_since) item.matched_since = now;
           if (now < deadline) continue;

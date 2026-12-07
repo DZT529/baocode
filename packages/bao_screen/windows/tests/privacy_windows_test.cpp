@@ -90,6 +90,63 @@ void TestGeometryAndPersistence() {
         "null snapshot rejected");
 }
 
+void TestSavedMaximizedFrames() {
+  using namespace bao_screen;
+  // Recorded application geometry: a borderless maximum on the primary screen
+  // and a standard maximum on the portrait screen must retain their own frame.
+  MONITORINFO primary = {};
+  primary.cbSize = sizeof(primary);
+  primary.dwFlags = MONITORINFOF_PRIMARY;
+  primary.rcMonitor = {0, 0, 2560, 1440};
+  primary.rcWork = {0, 0, 2560, 1380};
+  MONITORINFO secondary = {};
+  secondary.cbSize = sizeof(secondary);
+  secondary.rcMonitor = {-1080, 208, 0, 2128};
+  secondary.rcWork = {-1080, 208, 0, 2068};
+  const RECT primary_system = {-9, -9, 2569, 1389};
+  const RECT secondary_system = {-1089, 199, 9, 2077};
+  WindowPlacementRecord saved = {};
+  saved.placement.showCmd = SW_SHOWMAXIMIZED;
+  saved.normal_screen_rect = {6, 5, 804, 543};
+  saved.screen_rect = primary.rcWork;
+  Check(SavedMaximizedFrame(saved, primary, primary_system),
+        "saved borderless application maximum accepted");
+  saved.screen_rect = secondary_system;
+  Check(SavedMaximizedFrame(saved, secondary, secondary_system),
+        "saved system-bordered portrait maximum accepted");
+  saved.screen_rect = {-1085, 203, 5, 2073};
+  Check(SavedMaximizedFrame(saved, secondary, secondary_system),
+        "saved application-specific invisible border accepted");
+  for (const RECT& stale : {
+      RECT{0, 0, 1280, 690}, RECT{1, 0, 2560, 1380},
+      RECT{0, 0, 2560, 1379}, RECT{-10, -9, 2569, 1389},
+      RECT{2800, 200, 3600, 900}, RECT{2560, 1380, 0, 0},
+      RECT{0, 0, 0, 0}, RECT{-1000001, -1000001, 1000001, 1000001}}) {
+    saved.screen_rect = stale;
+    Check(!SavedMaximizedFrame(saved, primary, primary_system),
+          "stale, offscreen or malformed maximum rejected");
+  }
+  saved.screen_rect = primary.rcWork;
+  MONITORINFO changed = primary;
+  changed.rcWork.bottom = 1340;
+  Check(!SavedMaximizedFrame(saved, changed, { -9, -9, 2569, 1349 }),
+        "changed taskbar workarea rejects old maximum");
+  saved.placement.showCmd = SW_SHOWNORMAL;
+  Check(!SavedMaximizedFrame(saved, primary, primary_system),
+        "normal window never treated as saved maximum");
+
+  saved.placement.showCmd = SW_SHOWMAXIMIZED;
+  saved.screen_rect = secondary.rcWork;
+  const std::vector<MONITORINFO> monitors = {primary, secondary};
+  // The saved normal/reopen rectangle can legitimately be on another screen.
+  // A borderless frame needs no HWND-specific system metrics in this pure test.
+  Check(&PlacementMonitor(saved, saved.normal_screen_rect, monitors) == &monitors[1],
+        "saved maximized screen takes precedence over normal reopen screen");
+  saved.screen_rect = {2800, 200, 3600, 900};
+  Check(&PlacementMonitor(saved, saved.normal_screen_rect, monitors) == &monitors[0],
+        "removed maximum screen falls back to normal reopen screen");
+}
+
 LRESULT CALLBACK FixtureProc(HWND window, UINT message, WPARAM first, LPARAM second) {
   return DefWindowProcW(window, message, first, second);
 }
@@ -273,7 +330,8 @@ void TestOwnedWindows() {
   Check(IsIconic(minimized), "minimized state preserved");
   Check(IsZoomed(maximized), "maximized state preserved");
   Check(GetWindowRect(maximized, &actual) &&
-      IntersectsWorkarea(actual, list.monitors), "maximized fixture returned onscreen");
+      EqualRectValue(actual, saved[2].screen_rect),
+      "maximized fixture restored to exact saved outer frame");
   const RECT maximum_normal = RestoredNormalRect(saved[2].normal_screen_rect, list.monitors);
   const auto& maximum_monitor = BestMonitor(maximum_normal, list.monitors);
   const RECT& maximum_work = maximum_monitor.rcWork;
@@ -436,6 +494,7 @@ void TestAsyncPlacement(HDESK desktop) {
 
 int main() {
   TestGeometryAndPersistence();
+  TestSavedMaximizedFrames();
   wchar_t desktop_name[80] = {};
   swprintf_s(desktop_name, L"BaoPrivacyPlacementTest_%lu", GetCurrentProcessId());
   HDESK desktop = CreateDesktopW(desktop_name, nullptr, nullptr, 0,
@@ -452,6 +511,7 @@ int main() {
   Check(CloseDesktop(desktop), "test desktop closed after thread exit");
   std::cout << "PASS: persistence/geometry; normal/minimized/maximized; owned/nested/new-modal; "
       "hidden/tool/noactivate/session/identity exclusions; preserved edge layout; "
-      "cross-thread late move/shared timeout; no input activation\n";
+      "saved application maximum/screen geometry; cross-thread late move/shared timeout; "
+      "no input activation\n";
   return 0;
 }

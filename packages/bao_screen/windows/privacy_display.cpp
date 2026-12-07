@@ -234,7 +234,10 @@ DWORD DecodeSnapshot(const std::vector<BYTE>& bytes, Snapshot* state) {
   return ValidSnapshot(*state) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
 }
 
-DWORD Query(UINT32 flags, Snapshot* state) {
+DWORD Query(UINT32 flags, Snapshot* state,
+            DISPLAYCONFIG_TOPOLOGY_ID* topology = nullptr) {
+  const bool database = (flags & QDC_DATABASE_CURRENT) != 0;
+  if (database != (topology != nullptr)) return ERROR_INVALID_PARAMETER;
   for (int attempt = 0; attempt < 3; ++attempt) {
     UINT32 path_count = 0, mode_count = 0;
     LONG error = GetDisplayConfigBufferSizes(flags, &path_count, &mode_count);
@@ -243,7 +246,7 @@ DWORD Query(UINT32 flags, Snapshot* state) {
     state->paths.resize(path_count);
     state->modes.resize(mode_count);
     error = QueryDisplayConfig(flags, &path_count, state->paths.data(), &mode_count,
-                               state->modes.data(), nullptr);
+                               state->modes.data(), topology);
     if (error == ERROR_INSUFFICIENT_BUFFER) continue;
     if (error != ERROR_SUCCESS) return error;
     state->paths.resize(path_count);
@@ -725,6 +728,47 @@ DWORD OnInputDesktop(const std::function<DWORD()>& operation) {
   return result;
 }
 
+DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session) {
+  Snapshot current;
+  DWORD error = Query(kQueryFlags, &current);
+  if (error != ERROR_SUCCESS) { ReportRecoveryError(L"initial-query", error); return error; }
+  Snapshot persisted;
+  DISPLAYCONFIG_TOPOLOGY_ID topology = {};
+  error = Query(QDC_DATABASE_CURRENT | QDC_VIRTUAL_MODE_AWARE, &persisted, &topology);
+  // A failed database query cannot prove that Windows will restore the same
+  // layout at the next sign-in, so use the ordinary secure save path.
+  const bool persisted_matches = error == ERROR_SUCCESS &&
+      RestoredTopologyMatches(*original, persisted);
+  // A prior attempt may have restored the displays but left window placements
+  // pending. Skip apply only when both the active and saved database layouts
+  // already match the original physical configuration.
+  if (RestoredTopologyMatches(*original, current) && persisted_matches)
+    return ERROR_SUCCESS;
+  if (lock_session) {
+    error = EnsureLocked();
+    if (error != ERROR_SUCCESS) { ReportRecoveryError(L"lock", error); return error; }
+    // LockWorkStation switched input desktops; bind the same fresh thread to
+    // the newly active desktop before querying/applying the restored topology.
+    error = BindInputDesktop();
+    if (error != ERROR_SUCCESS) { ReportRecoveryError(L"desktop", error); return error; }
+    if (!SecureInputDesktop()) {
+      ReportRecoveryError(L"desktop-verify", ERROR_ACCESS_DENIED);
+      return ERROR_ACCESS_DENIED;
+    }
+  }
+  error = Apply(original, false, true);
+  if (error == ERROR_BAD_CONFIGURATION) error = Apply(original, true, true);
+  if (error != ERROR_SUCCESS) { ReportRecoveryError(L"apply", error); return error; }
+  Snapshot restored;
+  error = Query(kQueryFlags, &restored);
+  if (error != ERROR_SUCCESS) { ReportRecoveryError(L"query", error); return error; }
+  if (!RestoredTopologyMatches(*original, restored)) {
+    ReportRecoveryError(L"topology", ERROR_BAD_CONFIGURATION);
+    return ERROR_BAD_CONFIGURATION;
+  }
+  return ERROR_SUCCESS;
+}
+
 DWORD RestoreOnDesktop(bool lock_session) {
   const std::wstring directory = ServiceDirectory();
   if (directory.empty()) {
@@ -745,28 +789,8 @@ DWORD RestoreOnDesktop(bool lock_session) {
   // Legacy recovery files can contain the always-active MTT screen too.
   error = MakeIdleTopology(&original);
   if (error != ERROR_SUCCESS) { ReportRecoveryError(L"idle-topology", error); return error; }
-  if (lock_session) {
-    error = EnsureLocked();
-    if (error != ERROR_SUCCESS) { ReportRecoveryError(L"lock", error); return error; }
-    // LockWorkStation switched input desktops; bind the same fresh thread to
-    // the newly active desktop before querying/applying the restored topology.
-    error = BindInputDesktop();
-    if (error != ERROR_SUCCESS) { ReportRecoveryError(L"desktop", error); return error; }
-    if (!SecureInputDesktop()) {
-      ReportRecoveryError(L"desktop-verify", ERROR_ACCESS_DENIED);
-      return ERROR_ACCESS_DENIED;
-    }
-  }
-  error = Apply(&original, false, true);
-  if (error == ERROR_BAD_CONFIGURATION) error = Apply(&original, true, true);
-  if (error != ERROR_SUCCESS) { ReportRecoveryError(L"apply", error); return error; }
-  Snapshot restored;
-  error = Query(kQueryFlags, &restored);
-  if (error != ERROR_SUCCESS) { ReportRecoveryError(L"query", error); return error; }
-  if (!RestoredTopologyMatches(original, restored)) {
-    ReportRecoveryError(L"topology", ERROR_BAD_CONFIGURATION);
-    return ERROR_BAD_CONFIGURATION;
-  }
+  error = RestoreTopologyIfNeeded(&original, lock_session);
+  if (error != ERROR_SUCCESS) return error;
   PrivacyWindowRestoreSummary windows;
   const DWORD window_error = RestorePrivacyWindows(original.windows, &windows);
   if (window_error) {

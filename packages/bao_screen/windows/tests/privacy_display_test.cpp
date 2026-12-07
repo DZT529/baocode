@@ -10,14 +10,17 @@ LONG WINAPI TestQueryDisplayConfig(UINT32 flags, UINT32* path_count,
     DISPLAYCONFIG_MODE_INFO* modes, DISPLAYCONFIG_TOPOLOGY_ID* topology);
 LONG WINAPI TestSetDisplayConfig(UINT32 path_count, DISPLAYCONFIG_PATH_INFO* paths,
     UINT32 mode_count, DISPLAYCONFIG_MODE_INFO* modes, UINT32 flags);
+BOOL WINAPI TestLockWorkStation();
 }
 #define GetDisplayConfigBufferSizes TestGetDisplayConfigBufferSizes
 #define QueryDisplayConfig TestQueryDisplayConfig
 #define SetDisplayConfig TestSetDisplayConfig
+#define LockWorkStation TestLockWorkStation
 #include "../privacy_display.cpp"
 #undef GetDisplayConfigBufferSizes
 #undef QueryDisplayConfig
 #undef SetDisplayConfig
+#undef LockWorkStation
 
 #include <cstdlib>
 #include <iostream>
@@ -25,15 +28,27 @@ LONG WINAPI TestSetDisplayConfig(UINT32 path_count, DISPLAYCONFIG_PATH_INFO* pat
 namespace {
 bool fake_displays = false;
 bao_screen::Snapshot queried_topology;
+bao_screen::Snapshot persisted_topology;
 LONG query_error = ERROR_SUCCESS;
+LONG database_query_error = ERROR_SUCCESS;
+LONG set_error = ERROR_SUCCESS;
 UINT32 query_calls = 0;
+UINT32 database_query_calls = 0;
+UINT32 lock_calls = 0;
 std::vector<UINT32> set_flags;
+
+BOOL WINAPI TestLockWorkStation() {
+  ++lock_calls;
+  SetLastError(ERROR_ACCESS_DENIED);
+  return FALSE;
+}
 
 LONG WINAPI TestGetDisplayConfigBufferSizes(UINT32 flags, UINT32* paths, UINT32* modes) {
   if (!fake_displays) return GetDisplayConfigBufferSizes(flags, paths, modes);
   if (query_error) return query_error;
-  *paths = static_cast<UINT32>(queried_topology.paths.size());
-  *modes = static_cast<UINT32>(queried_topology.modes.size());
+  const auto& state = (flags & QDC_DATABASE_CURRENT) ? persisted_topology : queried_topology;
+  *paths = static_cast<UINT32>(state.paths.size());
+  *modes = static_cast<UINT32>(state.modes.size());
   return ERROR_SUCCESS;
 }
 
@@ -43,12 +58,20 @@ LONG WINAPI TestQueryDisplayConfig(UINT32 flags, UINT32* path_count,
   if (!fake_displays)
     return QueryDisplayConfig(flags, path_count, paths, mode_count, modes, topology);
   ++query_calls;
-  if (*path_count < queried_topology.paths.size() ||
-      *mode_count < queried_topology.modes.size()) return ERROR_INSUFFICIENT_BUFFER;
-  std::copy(queried_topology.paths.begin(), queried_topology.paths.end(), paths);
-  std::copy(queried_topology.modes.begin(), queried_topology.modes.end(), modes);
-  *path_count = static_cast<UINT32>(queried_topology.paths.size());
-  *mode_count = static_cast<UINT32>(queried_topology.modes.size());
+  const bool database = (flags & QDC_DATABASE_CURRENT) != 0;
+  if (database != (topology != nullptr)) return ERROR_INVALID_PARAMETER;
+  if (database) {
+    ++database_query_calls;
+    if (database_query_error) return database_query_error;
+    *topology = DISPLAYCONFIG_TOPOLOGY_EXTEND;
+  }
+  const auto& state = database ? persisted_topology : queried_topology;
+  if (*path_count < state.paths.size() ||
+      *mode_count < state.modes.size()) return ERROR_INSUFFICIENT_BUFFER;
+  std::copy(state.paths.begin(), state.paths.end(), paths);
+  std::copy(state.modes.begin(), state.modes.end(), modes);
+  *path_count = static_cast<UINT32>(state.paths.size());
+  *mode_count = static_cast<UINT32>(state.modes.size());
   return ERROR_SUCCESS;
 }
 
@@ -56,7 +79,7 @@ LONG WINAPI TestSetDisplayConfig(UINT32 path_count, DISPLAYCONFIG_PATH_INFO* pat
     UINT32 mode_count, DISPLAYCONFIG_MODE_INFO* modes, UINT32 flags) {
   if (!fake_displays) return SetDisplayConfig(path_count, paths, mode_count, modes, flags);
   set_flags.push_back(flags);
-  return ERROR_SUCCESS;
+  return set_error;
 }
 
 void Check(bool condition, const char* message) {
@@ -355,6 +378,63 @@ void TestRestoredTopology() {
   std::cout << "PASS: restored resolution, position, primary, rotation, refresh and index compatibility\n";
 }
 
+void TestAlreadyRestoredTopology() {
+  using namespace bao_screen;
+  fake_displays = true;
+  Snapshot expected = SyntheticTopology();
+  for (bool lock_session : {false, true}) {
+    queried_topology = expected;
+    std::reverse(queried_topology.paths.begin(), queried_topology.paths.end());
+    persisted_topology = queried_topology;
+    query_calls = database_query_calls = lock_calls = 0;
+    set_flags.clear();
+    Check(RestoreTopologyIfNeeded(&expected, lock_session) == ERROR_SUCCESS &&
+        query_calls == 2 && database_query_calls == 1 &&
+        lock_calls == 0 && set_flags.empty(),
+        "matching active and persisted layouts resume windows without lock or apply");
+  }
+  Snapshot queried;
+  DISPLAYCONFIG_TOPOLOGY_ID topology = {};
+  query_calls = 0;
+  Check(Query(QDC_DATABASE_CURRENT | QDC_VIRTUAL_MODE_AWARE, &queried) ==
+      ERROR_INVALID_PARAMETER &&
+      Query(kQueryFlags, &queried, &topology) == ERROR_INVALID_PARAMETER &&
+      query_calls == 0,
+      "database queries require a topology ID pointer and active queries reject one");
+  query_error = ERROR_ACCESS_DENIED;
+  set_flags.clear();
+  Check(RestoreTopologyIfNeeded(&expected, true) == ERROR_ACCESS_DENIED &&
+      lock_calls == 0 && set_flags.empty(),
+      "unknown current layout fails before applying or locking");
+  query_error = ERROR_SUCCESS;
+  persisted_topology = expected;
+  persisted_topology.modes[0].sourceMode.width = 1280;
+  query_calls = database_query_calls = 0;
+  Check(RestoreTopologyIfNeeded(&expected, false) == ERROR_SUCCESS &&
+      query_calls == 3 && database_query_calls == 1 && set_flags.size() == 2 &&
+      (set_flags.back() & SDC_SAVE_TO_DATABASE) && lock_calls == 0,
+      "matching active layout with different saved mode still applies and persists");
+  persisted_topology = expected;
+  database_query_error = ERROR_ACCESS_DENIED;
+  query_calls = database_query_calls = 0;
+  set_flags.clear();
+  Check(RestoreTopologyIfNeeded(&expected, false) == ERROR_SUCCESS &&
+      query_calls == 3 && database_query_calls == 1 && set_flags.size() == 2 &&
+      (set_flags.back() & SDC_SAVE_TO_DATABASE) && lock_calls == 0,
+      "unreadable database falls back to applying and saving the original layout");
+  database_query_error = ERROR_SUCCESS;
+  queried_topology = expected;
+  queried_topology.modes[0].sourceMode.width = 1280;
+  query_calls = database_query_calls = 0;
+  set_flags.clear();
+  Check(RestoreTopologyIfNeeded(&expected, false) == ERROR_BAD_CONFIGURATION &&
+      query_calls == 3 && database_query_calls == 1 &&
+      set_flags.size() == 2 && lock_calls == 0,
+      "same targets with wrong physical mode still require apply and exact verification");
+  fake_displays = false;
+  std::cout << "PASS: only matching active and persisted displays resume window recovery\n";
+}
+
 void TestRecoveryFileLifetime() {
   using namespace bao_screen;
   fake_displays = true;
@@ -387,6 +467,18 @@ void TestRecoveryFileLifetime() {
   Check(ReadFile(file.get(), readback, sizeof(readback), &read, nullptr) &&
       read == sizeof(payload) && std::memcmp(payload, readback, sizeof(payload)) == 0,
       "retry retains the original snapshot bytes");
+  persisted_topology = expected;
+  database_query_error = ERROR_ACCESS_DENIED;
+  set_error = ERROR_ACCESS_DENIED;
+  Check(RestoreTopologyIfNeeded(&queried_topology, false) == ERROR_ACCESS_DENIED,
+      "database query and apply failure propagate without completing recovery");
+  database_query_error = set_error = ERROR_SUCCESS;
+  file.reset(INVALID_HANDLE_VALUE);
+  Check(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
+      "database query and apply failure preserve the original snapshot");
+  file.reset(CreateFileW(path, GENERIC_READ | DELETE,
+      FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+  Check(file.valid(), "reopen snapshot after database query and apply failure");
   Check(SameTargets(expected, queried_topology), "initial restored targets match");
   // Model a target change while RestorePrivacyWindows runs, after the first
   // target verification but before completing recovery.
@@ -414,6 +506,12 @@ void TestRecoveryFileLifetime() {
   query_error = ERROR_ACCESS_DENIED;
   Check(CompleteRestore(file.get(), expected, ERROR_SUCCESS) == ERROR_ACCESS_DENIED,
       "final query failure preserves recovery instead of deleting it");
+  file.reset(INVALID_HANDLE_VALUE);
+  Check(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES,
+      "query failure leaves the recovery file available for retry");
+  file.reset(CreateFileW(path, GENERIC_READ | DELETE,
+      FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+  Check(file.valid(), "reopen snapshot after final query failure");
   query_error = ERROR_SUCCESS;
   queried_topology = expected;
   query_calls = 0;
@@ -460,6 +558,7 @@ int wmain(int argc, wchar_t** argv) {
   TestPureOperations();
   TestRestoredTopology();
   TestApplyPersistence();
+  TestAlreadyRestoredTopology();
   TestRecoveryFileLifetime();
   return 0;
 }
