@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwchar>
 
+#include "capture_display_selection.h"
 #include "mf_h264_encoder.h"
 #include "secure_capture_client.h"
 
@@ -628,9 +629,17 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
                                            int32_t* out_width,
                                            int32_t* out_height,
                                            std::string* error_out) {
+  const bool use_privacy = remote_privacy_active_ || RemotePrivacyEnabled();
+  if (!use_privacy && cfg.display_id != 0) {
+    const auto available = EnumerateDisplays(GetFlutterViewHwnd());
+    if (!SelectCaptureDisplay(available, cfg.display_id, false, {})) {
+      if (error_out) *error_out = "Requested display unavailable";
+      return false;
+    }
+  }
   StopCaptureInternal(/*notify_dart=*/true, /*preserve_privacy=*/true);
 
-  if (remote_privacy_active_ || RemotePrivacyEnabled()) {
+  if (use_privacy) {
     // Reconfirm even an existing session: an earlier stop can time out locally
     // while the broker subsequently restores and removes its virtual display.
     // The broker returns the current display for an active same-host session.
@@ -660,37 +669,15 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
     return fail_start();
   }
 
-  const WinDisplayInfo* target = nullptr;
-  if (remote_privacy_active_) {
-    for (const auto& d : displays) {
-      if (_wcsicmp(d.device_name.c_str(),
-                    remote_privacy_device_name_.c_str()) == 0) {
-        target = &d;
-        break;
-      }
-    }
-    if (!target) {
-      if (error_out) *error_out = "Privacy display unavailable";
-      return fail_start();
-    }
-  } else if (cfg.display_id > 0) {
-    for (const auto& d : displays) {
-      if (d.id == cfg.display_id) {
-        target = &d;
-        break;
-      }
-    }
-  }
+  const WinDisplayInfo* target = SelectCaptureDisplay(
+      displays, cfg.display_id, remote_privacy_active_,
+      remote_privacy_device_name_);
   if (!target) {
-    for (const auto& d : displays) {
-      if (d.active) {
-        target = &d;
-        break;
-      }
+    if (error_out) {
+      *error_out = remote_privacy_active_ ? "Privacy display unavailable"
+                                        : "Requested display unavailable";
     }
-  }
-  if (!target) {
-    target = &displays[0];
+    return fail_start();
   }
 
   // Probe capture dimensions synchronously so startCapture returns accurate
@@ -1102,6 +1089,10 @@ void BaoScreenPlugin::HandleMethodCall(
     flutter::EncodableList list;
     list.reserve(displays.size());
     for (const auto& d : displays) {
+      if (!IsCaptureDisplaySelectable(d, remote_privacy_active_,
+                                      remote_privacy_device_name_)) {
+        continue;
+      }
       flutter::EncodableMap item;
       item[flutter::EncodableValue("id")] = flutter::EncodableValue(d.id);
       item[flutter::EncodableValue("name")] = flutter::EncodableValue(d.name);

@@ -956,8 +956,11 @@ class _ActiveScreenSession {
   int _lastHeight;
   bool _idrRequestedWhileIdle = false;
   bool _localInputActive = false;
+  bool _switchingDisplay = false;
+  bool _awaitingCaptureIdr = false;
   bool _closed = false;
   Future<void>? _closing;
+  Future<void> _clientConfigQueue = Future<void>.value();
 
   /// Recent frame sequence numbers mapped to local monotonic send timestamps
   /// (milliseconds) for RTT calculation from `FrameAckPacket`.
@@ -1011,7 +1014,11 @@ class _ActiveScreenSession {
   }
 
   void _onFrame(EncodedVideoFrame frame) {
-    if (_closed) return;
+    if (_closed || _switchingDisplay) return;
+    if (_awaitingCaptureIdr) {
+      if (!frame.isIdr) return;
+      _awaitingCaptureIdr = false;
+    }
     final decision = rateController.tryAcquireSendSlot(isIdr: frame.isIdr);
     if (decision != FrameSendDecision.send) {
       if (decision == FrameSendDecision.dropAwaitingIdr &&
@@ -1093,7 +1100,7 @@ class _ActiveScreenSession {
           unawaited(host.injectInput(event.toNativePayload()));
         }
       case StreamConfigPacket(:final config):
-        unawaited(_applyClientConfig(config));
+        unawaited(_queueCaptureChange(() => _applyClientConfig(config)));
       case FrameAckPacket(:final lastDecodedSeq):
         final sentAt = _sentAtMs.remove(lastDecodedSeq);
         final rttMs = sentAt == null
@@ -1106,37 +1113,54 @@ class _ActiveScreenSession {
     }
   }
 
+  Future<void> _queueCaptureChange(Future<void> Function() change) {
+    return _clientConfigQueue = _clientConfigQueue.then((_) => change()).catchError(
+      (Object _) {
+        if (!_closed) sendStatus();
+      },
+    );
+  }
+
   Future<void> _applyClientConfig(ScreenStreamConfig config) async {
     if (_closed) return;
 
-    var displayChanged = false;
+    ScreenDisplay? requestedDisplay;
     if (config.displayId case final requestedId?
         when requestedId != activeDisplay.id) {
-      ScreenDisplay? matched = _findDisplay(_displays, requestedId);
-      if (matched == null) {
-        final refreshed = await host.listDisplays();
-        if (_closed) return;
-        if (refreshed.isNotEmpty) {
-          _displays = refreshed;
-          matched = _findDisplay(_displays, requestedId);
-        }
-      }
-      if (matched != null) {
-        activeDisplay = matched;
-        displayChanged = true;
+      // The phone may still have a display list from before privacy, hotplug,
+      // or recovery. Never silently select a different screen for a stale ID.
+      _displays = await host.listDisplays();
+      if (_closed) return;
+      requestedDisplay = _findDisplay(_displays, requestedId);
+      if (requestedDisplay == null) {
+        sendStatus();
+        return;
       }
     }
 
     final adj = rateController.applyClientConfig(config);
     final profile = adj.profile;
-    await host.updateCapture(
-      displayId: displayChanged ? activeDisplay.id : null,
-      maxWidth: profile.maxWidth,
-      maxHeight: profile.maxHeight,
-      fps: profile.fps,
-      bitrateKbps: profile.bitrateKbps,
-      forceIdr: adj.forceIdr || config.forceIdr || displayChanged,
-    );
+    if (requestedDisplay != null) {
+      // A native privacy session can redirect capture to its virtual output.
+      // startCapture reports that actual target; updateCapture only returns a
+      // bool. Do not relabel old frames while waiting for the new target.
+      if (!await _restartCapture(requestedDisplay)) {
+        if (!_closed) sendStatus();
+        return;
+      }
+    } else {
+      final updated = await host.updateCapture(
+        maxWidth: profile.maxWidth,
+        maxHeight: profile.maxHeight,
+        fps: profile.fps,
+        bitrateKbps: profile.bitrateKbps,
+        forceIdr: adj.forceIdr || config.forceIdr,
+      );
+      if (!updated) {
+        if (!_closed) sendStatus();
+        return;
+      }
+    }
     if (_closed) return;
 
     service._syncBanner(this);
@@ -1145,7 +1169,10 @@ class _ActiveScreenSession {
 
   /// Refreshes display metadata and restarts native capture after an OS
   /// resolution change so the encoder and mobile aspect ratio update cleanly.
-  Future<void> reloadAfterResolutionChange() async {
+  Future<void> reloadAfterResolutionChange() =>
+      _queueCaptureChange(_reloadAfterResolutionChange);
+
+  Future<void> _reloadAfterResolutionChange() async {
     if (_closed) return;
     final refreshed = await host.listDisplays();
     if (_closed) return;
@@ -1156,30 +1183,48 @@ class _ActiveScreenSession {
         activeDisplay = matched;
       }
     }
-    final profile = rateController.currentProfile;
-    final res = await host.startCapture(
-      displayId: activeDisplay.id,
-      maxWidth: profile.maxWidth,
-      maxHeight: profile.maxHeight,
-      fps: profile.fps,
-      bitrateKbps: profile.bitrateKbps,
-    );
+    await _restartCapture(activeDisplay);
     if (_closed) return;
-    if (res.ok) {
-      final captureDisplays = await host.listDisplays();
-      if (_closed) return;
-      if (captureDisplays.isNotEmpty) {
-        _displays = captureDisplays;
-        activeDisplay = ScreenHostService._pickDisplay(
-          _displays,
-          res.displayId ?? activeDisplay.id,
-        );
-      }
-      if (res.width > 0) _lastWidth = res.width;
-      if (res.height > 0) _lastHeight = res.height;
-    }
     service._syncBanner(this);
     sendStatus();
+  }
+
+  Future<bool> _restartCapture(ScreenDisplay requestedDisplay) async {
+    if (_closed) return false;
+    final profile = rateController.currentProfile;
+    _switchingDisplay = true;
+    try {
+      final capture = await host.startCapture(
+        displayId: requestedDisplay.id,
+        maxWidth: profile.maxWidth,
+        maxHeight: profile.maxHeight,
+        fps: profile.fps,
+        bitrateKbps: profile.bitrateKbps,
+      );
+      if (_closed || !capture.ok) return false;
+      _displays = await host.listDisplays();
+      if (_closed) return false;
+      // An explicit native result must match exactly. A disappeared target
+      // cannot be replaced with an arbitrary primary screen label.
+      final actualDisplay = capture.displayId == null && _displays.isNotEmpty
+          ? ScreenHostService._pickDisplay(_displays, requestedDisplay.id)
+          : _findDisplay(_displays, capture.displayId ?? requestedDisplay.id);
+      if (actualDisplay == null) {
+        await close();
+        return false;
+      }
+      activeDisplay = actualDisplay;
+      if (capture.width > 0) _lastWidth = capture.width;
+      if (capture.height > 0) _lastHeight = capture.height;
+      _awaitingCaptureIdr = true;
+      _idrRequestedWhileIdle = false;
+    } finally {
+      _switchingDisplay = false;
+    }
+    // The first keyframe may have arrived while refreshing display metadata.
+    // Resume with a fresh keyframe so the phone can decode the new stream.
+    await host.updateCapture(forceIdr: true);
+    return !_closed;
   }
 
   void _applyRateAdjustment(RateAdjustment adj) {

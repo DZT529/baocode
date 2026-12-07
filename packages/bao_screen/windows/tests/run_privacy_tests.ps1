@@ -1,4 +1,4 @@
-# Runs only the five standalone unit tests. No smoke fixture, --inspect,
+# Runs only the standalone unit tests. No smoke fixture, --inspect,
 # display switching, session locking, driver toggling, or service operations.
 # The window test creates its own desktop and never makes it the input desktop.
 param(
@@ -15,6 +15,7 @@ $VcEnvironment = [IO.Path]::GetFullPath($VcEnvironment)
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $utf8 = New-Object Text.UTF8Encoding($false)
 $tests = @(
+    @{ Name = 'capture_display_selection_test'; Extra = @(); Libraries = @() },
     @{ Name = 'privacy_display_test'; Extra = @('privacy_windows.cpp'); Libraries = @('advapi32.lib', 'user32.lib', 'gdi32.lib', 'dwmapi.lib', 'setupapi.lib', 'cfgmgr32.lib', 'wtsapi32.lib') },
     @{ Name = 'privacy_recovery_test'; Extra = @(); Libraries = @('advapi32.lib', 'bcrypt.lib', 'cfgmgr32.lib', 'crypt32.lib', 'newdev.lib', 'ole32.lib', 'rpcrt4.lib', 'setupapi.lib', 'userenv.lib', 'wintrust.lib', 'wtsapi32.lib') },
     @{ Name = 'privacy_client_wait_test'; Extra = @('dxgi_capture.cpp'); Libraries = @('advapi32.lib', 'user32.lib', 'gdi32.lib', 'd3d11.lib', 'dxgi.lib', 'ole32.lib', 'wtsapi32.lib', 'setupapi.lib') },
@@ -72,4 +73,4 @@ foreach ($test in $tests) {
     }
     Write-Host "PASS  $name"
 }
-Write-Host "PASS: all 5 privacy unit tests. Build and test logs: $build"
+Write-Host "PASS: all $($tests.Count) privacy unit tests. Build and test logs: $build"

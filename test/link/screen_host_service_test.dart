@@ -49,8 +49,11 @@ class _FakeBaoScreenHost extends BaoScreenHost {
 
   final List<Map<String, Object?>> startCalls = [];
   ScreenCaptureResult? captureResult;
+  Future<ScreenCaptureResult> Function(int displayId)? captureCallback;
   void Function()? onStartCapture;
   final List<Map<String, Object?>> updateCalls = [];
+  bool updateResult = true;
+  int listDisplaysCalls = 0;
   int stopCalls = 0;
   final List<Uint8List> injectedInputs = [];
   final List<ScreenPermissionKind> openedSettings = [];
@@ -169,7 +172,10 @@ class _FakeBaoScreenHost extends BaoScreenHost {
   }
 
   @override
-  Future<List<ScreenDisplay>> listDisplays() async => displays;
+  Future<List<ScreenDisplay>> listDisplays() async {
+    listDisplaysCalls++;
+    return displays;
+  }
 
   @override
   Future<ScreenCaptureResult> startCapture({
@@ -187,6 +193,7 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       'bitrateKbps': bitrateKbps,
     });
     onStartCapture?.call();
+    if (captureCallback case final callback?) return callback(displayId);
     return captureResult ??
         ScreenCaptureResult(ok: true, width: maxWidth, height: maxHeight);
   }
@@ -208,7 +215,7 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       'bitrateKbps': ?bitrateKbps,
       'forceIdr': ?forceIdr,
     });
-    return true;
+    return updateResult;
   }
 
   @override
@@ -328,6 +335,46 @@ EncodedVideoFrame _frame({
   tsMs: tsMs,
   nalBytes: Uint8List.fromList(nal),
 );
+
+Future<(ScreenHostService, LinkChannel, List<ScreenPacket>)>
+_openObservedScreenSession(
+  _FakeBaoScreenHost host, {
+  void Function(Object error)? onChannelError,
+}) async {
+  final service = ScreenHostService(host: host, resolutionSettleDelay: Duration.zero)
+    ..configure(allowView: true, allowControl: true);
+  addTearDown(() async {
+    service.dispose();
+    await host.dispose();
+  });
+  final (client, server, _, _) = await _peerPair();
+  addTearDown(() async {
+    await client.close();
+    await server.close();
+  });
+  server.onChannel = (method, params, channel) =>
+      service.handleChannel(server, 'Android phone', params, channel);
+  final channel = await client.openChannel(LinkMethods.screenStream, {
+    'mode': 'preview',
+  });
+  final received = <ScreenPacket>[];
+  final sub = channel.incoming.listen(
+    (bytes) => received.add(ScreenProtocol.decode(bytes)),
+    onError: onChannelError,
+  );
+  addTearDown(sub.cancel);
+  await pumpEventQueue();
+  return (service, channel, received);
+}
+
+Future<void> _selectDisplay(LinkChannel channel, int id) async {
+  await channel.sendRaw(
+    ScreenProtocol.encode(
+      StreamConfigPacket(config: ScreenStreamConfig(displayId: id)),
+    ),
+  );
+  await pumpEventQueue();
+}
 
 void main() {
   test('rejects screenStream when allowView is disabled', () async {
@@ -463,12 +510,11 @@ void main() {
     );
     await pumpEventQueue();
 
-    expect(fakeHost.updateCalls, isNotEmpty);
-    final lastUpdate = fakeHost.updateCalls.last;
-    expect(lastUpdate['displayId'], 0);
-    expect(lastUpdate['maxWidth'], ScreenStreamProfile.controlLan.maxWidth);
-    expect(lastUpdate['fps'], ScreenStreamProfile.controlLan.fps);
-    expect(lastUpdate['forceIdr'], isTrue);
+    expect(fakeHost.startCalls, hasLength(2));
+    final lastStart = fakeHost.startCalls.last;
+    expect(lastStart['displayId'], 0);
+    expect(lastStart['maxWidth'], ScreenStreamProfile.controlLan.maxWidth);
+    expect(lastStart['fps'], ScreenStreamProfile.controlLan.fps);
 
     expect(service.activeBanner.value?.controlling, isTrue);
     expect(service.activeBanner.value?.displayName, 'Built-in Retina Display');
@@ -487,6 +533,236 @@ void main() {
     expect(statuses.length, greaterThanOrEqualTo(2));
     expect(statuses.last.status.mode, ScreenMode.control);
     expect(statuses.last.status.activeDisplay, 0);
+  });
+
+  test('switches three displays using confirmed native capture targets', () async {
+    const virtualDisplay = ScreenDisplay(
+      id: 3,
+      name: 'Virtual Display',
+      width: 800,
+      height: 600,
+    );
+    final host = _FakeBaoScreenHost();
+    host.displays = [...host.displays, virtualDisplay];
+    host.captureCallback = (id) async {
+      final display = host.displays.singleWhere((d) => d.id == id);
+      return ScreenCaptureResult(
+        ok: true,
+        displayId: id,
+        width: display.width,
+        height: display.height,
+      );
+    };
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    for (final id in [0, 3, 1]) {
+      await _selectDisplay(channel, id);
+      final display = host.displays.singleWhere((d) => d.id == id);
+      final status = received.whereType<StatusJsonPacket>().last.status;
+      expect(status.activeDisplay, id);
+      expect(status.stats!.width, display.width);
+      expect(status.stats!.height, display.height);
+      expect(service.activeBanner.value?.displayName, display.name);
+      host.framesController.add(
+        _frame(idr: true, width: display.width, height: display.height),
+      );
+      await pumpEventQueue();
+      final frame = received.whereType<VideoFramePacket>().last;
+      expect(frame.displayId, id);
+      expect(frame.width, display.width);
+      expect(frame.height, display.height);
+      await channel.sendRaw(
+        ScreenProtocol.encode(
+          FrameAckPacket(lastDecodedSeq: frame.seq, clientTsMs: 100),
+        ),
+      );
+      await pumpEventQueue();
+    }
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0, 3, 1]);
+    expect(host.updateCalls.where((call) => call.containsKey('displayId')), isEmpty);
+  });
+
+  test('reports the actual native display after a redirected switch', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    const redirected = ScreenDisplay(
+      id: 7,
+      name: 'Native Capture Display',
+      width: 1920,
+      height: 1080,
+      primary: true,
+    );
+    host.captureCallback = (id) async {
+      expect(id, 0);
+      host.displays = [redirected];
+      return const ScreenCaptureResult(
+        ok: true,
+        displayId: 7,
+        width: 1280,
+        height: 720,
+      );
+    };
+    await _selectDisplay(channel, 0);
+    final status = received.whereType<StatusJsonPacket>().last.status;
+    expect(status.activeDisplay, 7);
+    expect(status.displays, [redirected]);
+    expect(status.stats!.width, 1280);
+    expect(status.stats!.height, 720);
+    expect(service.activeBanner.value?.displayName, redirected.name);
+    host.framesController.add(_frame(idr: true, width: 1280, height: 720));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>().single.displayId, 7);
+  });
+
+  test('keeps the confirmed display when native switching fails', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    host.captureCallback = (_) async =>
+        const ScreenCaptureResult(ok: false, error: 'capture_unavailable');
+    await _selectDisplay(channel, 0);
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 1);
+    expect(service.activeBanner.value?.displayName, 'Studio Display');
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>().every((frame) => frame.displayId == 1), isTrue);
+    expect(received.whereType<StatusJsonPacket>().every((packet) => packet.status.activeDisplay == 1), isTrue);
+  });
+
+  test('refreshes and rejects removed or unknown display IDs before capture', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    final before = host.listDisplaysCalls;
+    host.displays = [host.displays.last];
+    await _selectDisplay(channel, 0);
+    await _selectDisplay(channel, 999);
+    expect(host.listDisplaysCalls, greaterThanOrEqualTo(before + 2));
+    expect(host.startCalls, hasLength(1));
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 1);
+    expect(service.activeBanner.value?.displayName, 'Studio Display');
+  });
+
+  test('serializes rapid switches and drops frames while the target is pending', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    final pending = Completer<ScreenCaptureResult>();
+    addTearDown(() {
+      if (!pending.isCompleted) {
+        pending.complete(const ScreenCaptureResult(ok: false));
+      }
+    });
+    host.captureCallback = (id) async {
+      if (id == 0) return pending.future;
+      return const ScreenCaptureResult(
+        ok: true,
+        displayId: 1,
+        width: 1280,
+        height: 720,
+      );
+    };
+    await _selectDisplay(channel, 0);
+    await _selectDisplay(channel, 1);
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0]);
+    expect(service.activeBanner.value?.displayName, 'Studio Display');
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    pending.complete(const ScreenCaptureResult(
+      ok: true,
+      displayId: 0,
+      width: 1024,
+      height: 664,
+    ));
+    await pumpEventQueue();
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0, 1]);
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 1);
+    // The encoder may have emitted its first keyframe before the switch reply.
+    // Its dependent P frames must not reach the phone until a fresh IDR arrives.
+    host.framesController.add(_frame(idr: false, width: 1280, height: 720));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    expect(host.updateCalls.any((call) => call['forceIdr'] == true), isTrue);
+    host.framesController.add(_frame(idr: true, width: 1280, height: 720));
+    await pumpEventQueue();
+    final frame = received.whereType<VideoFramePacket>().single;
+    expect(frame.displayId, 1);
+    expect(frame.width, 1280);
+    expect(frame.height, 720);
+  });
+
+  test('closes instead of labeling frames with an unlisted native display', () async {
+    final host = _FakeBaoScreenHost();
+    final errors = <Object>[];
+    final (service, channel, received) = await _openObservedScreenSession(
+      host,
+      onChannelError: errors.add,
+    );
+    host.captureCallback = (_) async => const ScreenCaptureResult(
+      ok: true,
+      displayId: 7,
+      width: 1280,
+      height: 720,
+    );
+    await _selectDisplay(channel, 0);
+    await pumpEventQueue();
+    expect(channel.isClosed, isTrue);
+    expect(errors.single, isA<LinkClosedException>());
+    expect(service.activeBanner.value, isNull);
+    expect(host.stopCalls, greaterThanOrEqualTo(1));
+    expect(received.whereType<StatusJsonPacket>().every((packet) => packet.status.activeDisplay == 1), isTrue);
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+  });
+
+  test('queues a resolution restart behind a pending display switch', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    final pending = Completer<ScreenCaptureResult>();
+    addTearDown(() {
+      if (!pending.isCompleted) {
+        pending.complete(const ScreenCaptureResult(ok: false));
+      }
+    });
+    host.captureCallback = (id) async {
+      if (host.startCalls.length == 2) return pending.future;
+      final display = host.displays.singleWhere((d) => d.id == id);
+      return ScreenCaptureResult(
+        ok: true,
+        displayId: id,
+        width: display.width,
+        height: display.height,
+      );
+    };
+    await _selectDisplay(channel, 0);
+    var resolutionCompleted = false;
+    final resolution = service.setDisplayResolution(
+      displayId: 1,
+      width: 1920,
+      height: 1080,
+    ).then((result) {
+      resolutionCompleted = true;
+      return result;
+    });
+    await pumpEventQueue();
+    expect(host.setResolutionCalls, [(displayId: 1, width: 1920, height: 1080)]);
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0]);
+    expect(resolutionCompleted, isFalse);
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    pending.complete(const ScreenCaptureResult(
+      ok: true,
+      displayId: 0,
+      width: 1512,
+      height: 982,
+    ));
+    expect((await resolution)['ok'], isTrue);
+    await pumpEventQueue();
+    expect(host.startCalls.skip(1).every((call) => call['displayId'] == 0), isTrue);
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 0);
+    host.framesController.add(_frame(idr: true, width: 1512, height: 982));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>().single.displayId, 0);
+    expect(service.activeBanner.value?.displayName, 'Built-in Retina Display');
   });
 
   for (final actualDisplayId in <int?>[7, null]) {
