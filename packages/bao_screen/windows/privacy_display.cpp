@@ -631,15 +631,34 @@ DWORD LoadState(const std::wstring& path, Snapshot* state, Handle* held) {
   return DecodeSnapshot(bytes, state);
 }
 
-bool SecureInputDesktop() {
+bool SessionLocked(DWORD session) {
+  if (!session || session == MAXDWORD ||
+      WTSGetActiveConsoleSessionId() != session) return false;
+  wchar_t* raw = nullptr;
+  DWORD bytes = 0;
+  if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
+      WTSSessionInfoEx, &raw, &bytes)) return false;
+  const bool result = raw && bytes >= sizeof(WTSINFOEXW) &&
+      reinterpret_cast<WTSINFOEXW*>(raw)->Level == 1 &&
+      reinterpret_cast<WTSINFOEXW*>(raw)->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
+  if (raw) WTSFreeMemory(raw);
+  return result;
+}
+
+bool LockedInputDesktop(bool allow_default_curtain) {
   HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
   if (!desktop) return false;
   wchar_t name[256] = {};
   DWORD bytes = 0;
-  const bool secure = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes) &&
-      _wcsicmp(name, L"Winlogon") == 0;
+  const bool ok = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes) &&
+      (_wcsicmp(name, L"Winlogon") == 0 ||
+       (allow_default_curtain && _wcsicmp(name, L"Default") == 0));
   CloseDesktop(desktop);
-  return secure;
+  return ok;
+}
+
+bool SecureInputDesktop() {
+  return LockedInputDesktop(false);
 }
 
 void ReportLockTimeout(DWORD session, bool lock_called, BOOL lock_ok,
@@ -754,31 +773,25 @@ DWORD RequestInteractiveSessionLock(DWORD session) {
   return exit_code;
 }
 
-DWORD EnsureLocked() {
+DWORD (*g_request_session_lock)(DWORD) = &RequestInteractiveSessionLock;
+
+DWORD EnsureLocked(bool* allow_default_curtain = nullptr) {
+  if (allow_default_curtain) *allow_default_curtain = false;
   const DWORD session = WTSGetActiveConsoleSessionId();
-  auto locked = [session]() {
-    if (!session || session == MAXDWORD ||
-        WTSGetActiveConsoleSessionId() != session) return false;
-    wchar_t* raw = nullptr;
-    DWORD bytes = 0;
-    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
-        WTSSessionInfoEx, &raw, &bytes)) return false;
-    const bool result = raw && bytes >= sizeof(WTSINFOEXW) &&
-        reinterpret_cast<WTSINFOEXW*>(raw)->Level == 1 &&
-        reinterpret_cast<WTSINFOEXW*>(raw)->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
-    if (raw) WTSFreeMemory(raw);
-    return result;
-  };
-  if (locked() && SecureInputDesktop()) return ERROR_SUCCESS;
-  // WTS can still report LOCK while the active input desktop is Default.
-  // Request the lock whenever the combined confirmation above is incomplete.
-  const DWORD lock_error = RequestInteractiveSessionLock(session);
+  if (SessionLocked(session) && SecureInputDesktop()) return ERROR_SUCCESS;
+  // Windows 11 LockApp.exe renders the initial lock curtain on Default with
+  // SessionFlags == WTS_SESSIONSTATE_LOCK before any key opens Winlogon.
+  // Confirm the lock via the console user's interactive token first.
+  const DWORD lock_error = g_request_session_lock(session);
   if (lock_error) {
     ReportLockTimeout(session, true, FALSE, lock_error);
     return lock_error;
   }
   for (int i = 0; i < 100; ++i) {
-    if (locked() && SecureInputDesktop()) return ERROR_SUCCESS;
+    if (SessionLocked(session) && LockedInputDesktop(true)) {
+      if (allow_default_curtain) *allow_default_curtain = !SecureInputDesktop();
+      return ERROR_SUCCESS;
+    }
     Sleep(50);
   }
   ReportLockTimeout(session, true, TRUE, ERROR_SUCCESS);
@@ -828,7 +841,11 @@ DWORD OnInputDesktop(const std::function<DWORD()>& operation) {
   return result;
 }
 
-DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session) {
+DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session,
+                              bool* secure_desktop_bound = nullptr,
+                              bool* topology_already_restored = nullptr) {
+  if (secure_desktop_bound) *secure_desktop_bound = false;
+  if (topology_already_restored) *topology_already_restored = false;
   Snapshot current;
   DWORD error = Query(kQueryFlags, &current);
   if (error != ERROR_SUCCESS) { ReportRecoveryError(L"initial-query", error); return error; }
@@ -842,19 +859,24 @@ DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session) {
   // A prior attempt may have restored the displays but left window placements
   // pending. Skip apply only when both the active and saved database layouts
   // already match the original physical configuration.
-  if (RestoredTopologyMatches(*original, current) && persisted_matches)
+  if (RestoredTopologyMatches(*original, current) && persisted_matches) {
+    if (topology_already_restored) *topology_already_restored = true;
     return ERROR_SUCCESS;
+  }
   if (lock_session) {
-    error = EnsureLocked();
+    bool allow_default_curtain = false;
+    error = EnsureLocked(&allow_default_curtain);
     if (error != ERROR_SUCCESS) { ReportRecoveryError(L"lock", error); return error; }
     // LockWorkStation switched input desktops; bind the same fresh thread to
     // the newly active desktop before querying/applying the restored topology.
     error = BindInputDesktop();
     if (error != ERROR_SUCCESS) { ReportRecoveryError(L"desktop", error); return error; }
-    if (!SecureInputDesktop()) {
+    if (!SessionLocked(WTSGetActiveConsoleSessionId()) ||
+        !LockedInputDesktop(allow_default_curtain)) {
       ReportRecoveryError(L"desktop-verify", ERROR_ACCESS_DENIED);
       return ERROR_ACCESS_DENIED;
     }
+    if (secure_desktop_bound) *secure_desktop_bound = true;
   }
   error = Apply(original, false, true);
   if (error == ERROR_BAD_CONFIGURATION) error = Apply(original, true, true);
@@ -871,22 +893,26 @@ DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session) {
 
 DWORD RestoreWindowsOnDesktop(const std::vector<WindowPlacementRecord>& original,
                              bool lock_session,
-                             PrivacyWindowRestoreSummary* windows) {
-  DWORD error = RestorePrivacyWindows(original, windows);
-  if (error != ERROR_NOT_SUPPORTED || !lock_session) return error;
+                             PrivacyWindowRestoreSummary* windows,
+                             bool secure_desktop_bound = false) {
+  DWORD error = RestorePrivacyWindows(original, windows, secure_desktop_bound);
+  if (error != ERROR_NOT_SUPPORTED || !lock_session || secure_desktop_bound)
+    return error;
   // A saved maximized window cannot be restored without activating it while
   // Default is visible. Topology may already match, so request the secure
   // desktop here too, then retry placements once with the user safely locked.
-  error = EnsureLocked();
+  bool allow_default_curtain = false;
+  error = EnsureLocked(&allow_default_curtain);
   if (error) { ReportRecoveryError(L"window-lock", error); return error; }
   error = BindInputDesktop();
   if (error) { ReportRecoveryError(L"window-desktop", error); return error; }
-  if (!SecureInputDesktop()) {
+  if (!SessionLocked(WTSGetActiveConsoleSessionId()) ||
+      !LockedInputDesktop(allow_default_curtain)) {
     ReportRecoveryError(L"window-desktop-verify", ERROR_ACCESS_DENIED);
     return ERROR_ACCESS_DENIED;
   }
   *windows = {};
-  return RestorePrivacyWindows(original, windows);
+  return RestorePrivacyWindows(original, windows, true);
 }
 
 DWORD RestoreOnDesktop(bool lock_session) {
@@ -909,10 +935,19 @@ DWORD RestoreOnDesktop(bool lock_session) {
   // Legacy recovery files can contain the always-active MTT screen too.
   error = MakeIdleTopology(&original);
   if (error != ERROR_SUCCESS) { ReportRecoveryError(L"idle-topology", error); return error; }
-  error = RestoreTopologyIfNeeded(&original, lock_session);
+  bool secure_desktop_bound = false;
+  bool topology_already_restored = false;
+  error = RestoreTopologyIfNeeded(&original, lock_session, &secure_desktop_bound,
+                                  &topology_already_restored);
   if (error != ERROR_SUCCESS) return error;
+  // Never surprise-lock an already-restored physical desktop while the user is
+  // actively working in an unlocked session.
+  const bool lock_for_windows = lock_session &&
+      (!topology_already_restored ||
+       SessionLocked(WTSGetActiveConsoleSessionId()));
   PrivacyWindowRestoreSummary windows;
-  const DWORD window_error = RestoreWindowsOnDesktop(original.windows, lock_session, &windows);
+  const DWORD window_error = RestoreWindowsOnDesktop(
+      original.windows, lock_for_windows, &windows, secure_desktop_bound);
   if (window_error) {
     wchar_t message[192] = {};
     swprintf_s(message, L"BaoCode privacy window restore: error=%lu restored=%u new=%u failed=%u\n",

@@ -578,14 +578,23 @@ void main() {
     expect(fakeHost.updateCalls.length, acknowledgedCallCount);
   });
 
-  test('keeps a slow secure-desktop startup alive past the old watchdog window', () async {
+  test('keeps a slow secure-desktop startup alive until the phone ACKs IDR', () async {
     final fakeHost = _FakeBaoScreenHost();
+    var startupFrameScheduled = false;
+    Timer? startupFrameTimer;
     fakeHost.updateCallback = (call) async {
-      if (call['forceIdr'] == true && fakeHost.updateCalls.length == 1) {
-        fakeHost.framesController.add(_frame(idr: true, tsMs: 11));
+      if (call['forceIdr'] == true && !startupFrameScheduled) {
+        startupFrameScheduled = true;
+        // Model the native worker attaching and producing its first secure
+        // desktop frame after the startup and prefetch delay. The test must
+        // keep the channel open while no frame exists yet.
+        startupFrameTimer = Timer(const Duration(seconds: 18), () {
+          fakeHost.framesController.add(_frame(idr: true, tsMs: 11));
+        });
       }
       return true;
     };
+    addTearDown(() => startupFrameTimer?.cancel());
     final service = ScreenHostService(host: fakeHost)..setAllowView(true);
     addTearDown(() async {
       service.dispose();
@@ -610,9 +619,10 @@ void main() {
     addTearDown(sub.cancel);
     await pumpEventQueue();
 
-    // A secure desktop can legitimately need more than the previous ~3.25s
-    // retry window before the phone finishes decoding and acknowledges IDR.
-    await Future<void>.delayed(const Duration(milliseconds: 3500));
+    await Future<void>.delayed(const Duration(seconds: 17));
+    expect(channel.isClosed, isFalse);
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    await Future<void>.delayed(const Duration(seconds: 2));
     expect(channel.isClosed, isFalse);
     final firstFrame = received.whereType<VideoFramePacket>().single;
     await channel.sendRaw(
@@ -681,10 +691,41 @@ void main() {
     final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
     addTearDown(sub.cancel);
 
-    await channel.done.timeout(const Duration(seconds: 10));
+    await channel.done.timeout(const Duration(seconds: 30));
     await service.stopAll();
     await pumpEventQueue();
-    expect(fakeHost.updateCalls.length, greaterThanOrEqualTo(32));
+    expect(fakeHost.updateCalls.length, greaterThanOrEqualTo(96));
+    expect(fakeHost.stopCalls, 1);
+    expect(service.isActive, isFalse);
+  });
+
+  test('closes promptly when the native frame stream reports an error', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+    await pumpEventQueue();
+
+    fakeHost.framesController.addError(StateError('capture failed'));
+    await channel.done.timeout(const Duration(seconds: 2));
+    await pumpEventQueue();
+
     expect(fakeHost.stopCalls, 1);
     expect(service.isActive, isFalse);
   });

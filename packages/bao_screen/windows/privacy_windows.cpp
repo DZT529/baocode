@@ -350,7 +350,8 @@ const MONITORINFO& PlacementMonitor(const WindowPlacementRecord& saved,
 }
 
 DWORD PlaceWindow(HWND window, DWORD session, const WindowPlacementRecord& saved,
-                  const MONITORINFO& monitor, const RECT& normal_rect) {
+                  const MONITORINFO& monitor, const RECT& normal_rect,
+                  bool session_locked = false) {
   WINDOWPLACEMENT placement = saved.placement;
   placement.rcNormalPosition = ScreenToWorkspace(normal_rect, monitor);
   placement.ptMinPosition = {-1, -1};
@@ -380,9 +381,10 @@ DWORD PlaceWindow(HWND window, DWORD session, const WindowPlacementRecord& saved
         SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS))
       return PlacementError();
   }
-  // Only a confirmed secure input desktop permits re-maximizing on default:
-  // this cannot activate a window on the user's current Winlogon input desktop.
-  if (cannot_maximize && InputDesktopIsWinlogon()) {
+  // A confirmed locked session (Winlogon or Windows 11 LockApp curtain on
+  // Default with WTS_SESSIONSTATE_LOCK) permits re-maximizing on default
+  // without activating a window on an unlocked interactive desktop.
+  if (cannot_maximize && (session_locked || InputDesktopIsWinlogon())) {
     placement.showCmd = SW_SHOWMAXIMIZED;
     cannot_maximize = false;
   }
@@ -414,7 +416,8 @@ bool PlacementMatches(HWND window, const WindowPlacementRecord& saved,
 DWORD RestoreWindowList(const std::vector<WindowPlacementRecord>& records,
                         const std::vector<HWND>& windows, DWORD session,
                         const std::vector<MONITORINFO>& monitors,
-                        PrivacyWindowRestoreSummary* summary) {
+                        PrivacyWindowRestoreSummary* summary,
+                        bool session_locked = false) {
   struct PendingPlacement {
     WindowPlacementRecord saved;
     RECT target;
@@ -500,7 +503,8 @@ DWORD RestoreWindowList(const std::vector<WindowPlacementRecord>& records,
           if (item.attempts >= 3 || (item.attempts && now - item.sent < retry_ms))
             continue;
           // PlaceWindow rechecks eligibility immediately before each mutation.
-          error = PlaceWindow(window, session, item.saved, monitor, item.target);
+          error = PlaceWindow(window, session, item.saved, monitor, item.target,
+                              session_locked);
           ++item.attempts;
           item.sent = now;
           if (!error) continue;
@@ -566,7 +570,8 @@ DWORD SnapshotPrivacyWindows(std::vector<WindowPlacementRecord>* records) {
 }
 
 DWORD RestorePrivacyWindows(const std::vector<WindowPlacementRecord>& records,
-                            PrivacyWindowRestoreSummary* summary) {
+                            PrivacyWindowRestoreSummary* summary,
+                            bool session_locked) {
   if (!summary) return ERROR_INVALID_PARAMETER;
   *summary = {};
   if (records.size() > kMaxWindows) return ERROR_INVALID_DATA;
@@ -585,7 +590,7 @@ DWORD RestorePrivacyWindows(const std::vector<WindowPlacementRecord>& records,
     if (!EnumDesktopWindows(desktop, CollectWindow, reinterpret_cast<LPARAM>(&windows)))
       return windows.error ? windows.error : PlacementError();
     return RestoreWindowList(records, windows.windows, session,
-                              monitors.monitors, summary);
+                              monitors.monitors, summary, session_locked);
   });
 }
 }  // namespace bao_screen

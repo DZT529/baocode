@@ -53,7 +53,8 @@ DWORD SnapshotPrivacyWindows(std::vector<WindowPlacementRecord>* records);
 // settle budget; only verified stable placements count as restored.
 // Errors for individual windows are collected in summary and do not stop others.
 DWORD RestorePrivacyWindows(const std::vector<WindowPlacementRecord>& records,
-                            PrivacyWindowRestoreSummary* summary);
+                            PrivacyWindowRestoreSummary* summary,
+                            bool session_locked = false);
 
 }  // namespace bao_screen
 

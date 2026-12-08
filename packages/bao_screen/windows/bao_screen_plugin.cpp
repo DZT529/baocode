@@ -629,7 +629,8 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
                                            int32_t* out_width,
                                            int32_t* out_height,
                                            std::string* error_out) {
-  const bool use_privacy = remote_privacy_active_ || RemotePrivacyEnabled();
+  const bool was_privacy_active = remote_privacy_active_;
+  const bool use_privacy = was_privacy_active || RemotePrivacyEnabled();
   if (!use_privacy && cfg.display_id != 0) {
     const auto available = EnumerateDisplays(GetFlutterViewHwnd());
     if (!SelectCaptureDisplay(available, cfg.display_id, false, {})) {
@@ -642,16 +643,20 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
   if (use_privacy) {
     // Reconfirm even an existing session: an earlier stop can time out locally
     // while the broker subsequently restores and removes its virtual display.
-    // The broker returns the current display for an active same-host session.
-    // The broker may activate privacy before a control reply fails or times out.
-    // Retain ownership until a successful stop confirms that it has restored it.
-    remote_privacy_active_ = true;
-    if (!StartRemotePrivacy(&remote_privacy_device_name_, error_out)) {
-      LogCaptureState("privacy_start_failed error=" +
-                      (error_out ? *error_out : std::string()));
-      StopCaptureInternal();
+    // Only retain local ownership on start failure when privacy was already
+    // active or the pipe reply was lost before an explicit broker rejection.
+    std::string start_error;
+    if (!StartRemotePrivacy(&remote_privacy_device_name_, &start_error)) {
+      if (error_out) *error_out = start_error;
+      LogCaptureState("privacy_start_failed error=" + start_error);
+      if (was_privacy_active ||
+          start_error.rfind("capture_denied_", 0) != 0) {
+        remote_privacy_active_ = true;
+        StopCaptureInternal();
+      }
       return false;
     }
+    remote_privacy_active_ = true;
   }
   const auto fail_start = [&]() {
     // A rejected restart leaves no active capture session to own privacy.
@@ -764,6 +769,10 @@ void BaoScreenPlugin::StopCaptureInternal(bool notify_dart,
       remote_privacy_device_name_.clear();
     } else {
       LogCaptureState("privacy_stop_failed error=" + error);
+      if (error.rfind("capture_denied_", 0) == 0) {
+        remote_privacy_active_ = false;
+        remote_privacy_device_name_.clear();
+      }
     }
   }
 }

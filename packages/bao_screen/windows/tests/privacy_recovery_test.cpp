@@ -67,7 +67,7 @@ int main() {
   replacement.recovery = guard.recovery;
   replacement.owned_vdd = guard.owned_vdd;
   replacement.recovery.StartAttempt(1100);
-  replacement.recovery.retry_after = 5200;  // A failed launch took time.
+  replacement.recovery.DeferAfterCompletion(4200);  // Failed launch elapsed.
   guard = std::move(replacement);  // No process was created by the failed launch.
   Check(guard.recovery.attempts == 2 && guard.owned_vdd,
         "failed replacement retains budget and VDD ownership");
@@ -77,14 +77,25 @@ int main() {
         "pending snapshot retries after a failed launch");
 
   guard.recovery.StartAttempt(5200);
-  Check(!PrivacyRecoveryDue(guard, true, 1000000),
-        "automatic recovery stops after three attempts");
+  Check(guard.recovery.attempts == 3 &&
+            !PrivacyRecoveryDue(guard, true, 15199) &&
+            PrivacyRecoveryDue(guard, true, 15200),
+        "recovery backs off after three fast attempts and remains retryable");
+  guard.recovery.StartAttempt(15200);
+  Check(guard.recovery.attempts == 3 &&
+            !PrivacyRecoveryDue(guard, true, 25199) &&
+            PrivacyRecoveryDue(guard, true, 25200),
+        "repeated recovery failures keep the bounded backoff");
+  guard.recovery.DeferAfterCompletion(40000);
+  Check(!PrivacyRecoveryDue(guard, true, 49999) &&
+            PrivacyRecoveryDue(guard, true, 50000),
+        "a long-running failed worker gets a full cooldown after exit");
   guard.recovery = {};  // Explicit Stop starts a new budget.
-  Check(PrivacyRecoveryDue(guard, true, 1000000),
+  Check(PrivacyRecoveryDue(guard, true, 50000),
         "explicit stop permits a fresh recovery budget");
   guard = PrivacyGuard();  // Completed recovery clears pending ownership/budget.
   Check(!guard.owned_vdd && guard.recovery.attempts == 0 &&
-            !PrivacyRecoveryDue(guard, false, 1000000),
+            !PrivacyRecoveryDue(guard, false, 50000),
         "successful recovery clears the budget and ownership");
   std::cout << "privacy_recovery_test=pass\n";
   return 0;

@@ -26,7 +26,8 @@ BOOL WINAPI TestGetUserObjectInformationW(HANDLE object, int index,
 }
 namespace bao_screen {
 DWORD TestRestorePrivacyWindows(const std::vector<WindowPlacementRecord>& original,
-                               PrivacyWindowRestoreSummary* summary);
+                               PrivacyWindowRestoreSummary* summary,
+                               bool session_locked = false);
 }
 #define GetDisplayConfigBufferSizes TestGetDisplayConfigBufferSizes
 #define QueryDisplayConfig TestQueryDisplayConfig
@@ -75,6 +76,8 @@ bool fake_locked = true;
 bool fake_secure_desktop = true;
 bool fake_bind_ok = true;
 bool change_desktop_on_bind = false;
+bool unlock_on_bind = false;
+bool last_window_session_locked = false;
 UINT32 bind_calls = 0;
 UINT32 event_registrations = 0;
 int desktop_tag = 0;
@@ -130,6 +133,7 @@ BOOL WINAPI TestSetThreadDesktop(HDESK desktop) {
   if (desktop != reinterpret_cast<HDESK>(&desktop_tag)) return SetThreadDesktop(desktop);
   ++bind_calls;
   if (change_desktop_on_bind) fake_secure_desktop = false;
+  if (unlock_on_bind) fake_locked = false;
   if (!fake_bind_ok) SetLastError(ERROR_ACCESS_DENIED);
   return fake_bind_ok ? TRUE : FALSE;
 }
@@ -741,6 +745,35 @@ void TestSecureWindowRestoreRetry() {
       window_calls == 1 && bind_calls == 1,
       "desktop changing to Default during binding prevents activation");
   change_desktop_on_bind = false;
+  // Windows 11 LockApp.exe curtain: interactive lock succeeds on Default with
+  // WTS_SESSIONSTATE_LOCK, binds once, and re-maximizes with session_locked.
+  auto* saved_lock_requester = g_request_session_lock;
+  g_request_session_lock = [](DWORD) -> DWORD {
+    ++lock_calls;
+    return ERROR_SUCCESS;
+  };
+  fake_secure_desktop = false;
+  fake_locked = true;
+  Check(run({ERROR_NOT_SUPPORTED, ERROR_SUCCESS}, true) == ERROR_SUCCESS &&
+      window_calls == 2 && bind_calls == 1 && lock_calls == 1 &&
+      last_window_session_locked,
+      "Windows 11 Default lock curtain binds after interactive lock and retries maximized windows");
+  unlock_on_bind = true;
+  Check(run({ERROR_NOT_SUPPORTED}, true) == ERROR_ACCESS_DENIED &&
+      window_calls == 1 && bind_calls == 1 && lock_calls == 1,
+      "session unlocking during Default desktop bind prevents activation");
+  unlock_on_bind = false;
+  fake_locked = true;
+  // When RestoreTopologyIfNeeded already locked and bound, RestoreWindowsOnDesktop
+  // passes session_locked on the first pass without locking a second time.
+  window_results = {ERROR_SUCCESS};
+  window_calls = bind_calls = lock_calls = 0;
+  last_window_session_locked = false;
+  Check(RestoreWindowsOnDesktop(original, true, &summary, true) == ERROR_SUCCESS &&
+      window_calls == 1 && bind_calls == 0 && lock_calls == 0 &&
+      last_window_session_locked,
+      "already bound topology lock restores maximized windows in one pass without double lock");
+  g_request_session_lock = saved_lock_requester;
   fake_secure_desktop = true;
   for (HDESK desktop : desktops) Check(TestCloseDesktop(desktop), "close fake desktop");
   g_open_desktops = nullptr;
@@ -772,8 +805,11 @@ void TestApplyPersistence() {
 
 namespace bao_screen {
 DWORD TestRestorePrivacyWindows(const std::vector<WindowPlacementRecord>& original,
-                               PrivacyWindowRestoreSummary* summary) {
-  if (!fake_window_restore) return RestorePrivacyWindows(original, summary);
+                               PrivacyWindowRestoreSummary* summary,
+                               bool session_locked) {
+  last_window_session_locked = session_locked;
+  if (!fake_window_restore)
+    return RestorePrivacyWindows(original, summary, session_locked);
   Check(window_calls < window_results.size(), "window recovery exceeded the planned attempts");
   const DWORD error = window_results[window_calls++];
   *summary = {};

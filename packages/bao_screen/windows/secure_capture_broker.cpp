@@ -34,6 +34,9 @@ constexpr wchar_t kApprovalFile[] = L"capture-authorization.bin";
 constexpr DWORD kApprovalMagic = 0x31414342;
 constexpr size_t kPathCapacity = 32768;
 constexpr size_t kSidCapacity = 184;
+constexpr ULONGLONG kPrivacyRecoveryRetryMs = 1000;
+constexpr ULONGLONG kPrivacyRecoveryBackoffMs = 10000;
+constexpr DWORD kPrivacyRecoveryFastAttempts = 3;
 
 class Handle {
  public:
@@ -97,11 +100,18 @@ struct PrivacyRecoveryBudget {
   ULONGLONG retry_after = 0;
 
   bool Due(ULONGLONG now) const {
-    return attempts < 3 && now >= retry_after;
+    return now >= retry_after;
+  }
+  ULONGLONG RetryDelayMs() const {
+    return attempts < kPrivacyRecoveryFastAttempts
+        ? kPrivacyRecoveryRetryMs : kPrivacyRecoveryBackoffMs;
+  }
+  void DeferAfterCompletion(ULONGLONG now) {
+    retry_after = now + RetryDelayMs();
   }
   void StartAttempt(ULONGLONG now) {
-    ++attempts;
-    retry_after = now + 1000;
+    if (attempts < kPrivacyRecoveryFastAttempts) ++attempts;
+    DeferAfterCompletion(now);
   }
 };
 
@@ -917,10 +927,11 @@ DWORD FinishPrivacy(PrivacyGuard* guard, bool retry_recovery = false,
                         error);
     guard->process.reset();
     ReleaseIdlePrivacyWorkerImage(guard);
+    if (HasPrivacyRecoveryWork(*guard))
+      guard->recovery.DeferAfterCompletion(GetTickCount64());
   }
   // A separate process recovers the flushed snapshot even if the guard itself
-  // crashed. Pending state remains eligible after a failed process has exited,
-  // with at most three spaced attempts until an explicit stop resets the budget.
+  // crashed. Keep retrying pending state at a bounded rate until it succeeds.
   if (PrivacyRecoveryDue(*guard, HasPrivacyRecoveryWork(*guard),
                          GetTickCount64())) {
     Caller recovery;
@@ -935,7 +946,7 @@ DWORD FinishPrivacy(PrivacyGuard* guard, bool retry_recovery = false,
                    WAIT_OBJECT_0) error = ERROR_TIMEOUT;
     // Launch can fail before creating a process. Preserve its attempt count and
     // ownership too, and leave a full delay after this operation completes.
-    replacement.recovery.retry_after = GetTickCount64() + 1000;
+    replacement.recovery.DeferAfterCompletion(GetTickCount64());
     PrivacyGuardState state;
     const bool have_state = ReadPrivacyState(replacement, &state);
     if (have_state) replacement.owned_vdd = state.enabled_vdd != 0;
@@ -1154,6 +1165,9 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
           if (!reply.error_code)
             wcscpy_s(reply.frame_pipe, inspection.device_name.c_str());
         } else if (request.command == SecureCaptureCommand::kPrivacyStart) {
+          if (!privacy.process && HasPrivacyRecoveryWork(privacy)) {
+            FinishPrivacy(&privacy, true, L"pre-start-recovery");
+          }
           if (privacy.process || HasPrivacyRecoveryWork(privacy)) {
             if (privacy.host_pid != caller.pid || privacy.device_name.empty() ||
                 !privacy.process ||

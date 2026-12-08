@@ -1247,7 +1247,10 @@ class _ActiveScreenSession {
   // waiting for the first secure-desktop frame after startCapture returns.
   // Keep this watchdog longer than the native five-second prefetch window,
   // while still closing a genuinely stalled stream so the phone can reconnect.
-  static const _maxInitialIdrRetries = 32;
+  // The Windows secure worker can take about 13 seconds to attach, then up to
+  // five seconds to prefetch its first frame. Allow time for encoding and the
+  // phone's decode ACK too, while still bounding a stream that never starts.
+  static const _maxInitialIdrRetries = 96;
 
   _ActiveScreenSession({
     required this.service,
@@ -1316,7 +1319,12 @@ class _ActiveScreenSession {
       rateController.mode == ScreenMode.control && canControlNow;
 
   void start() {
-    _framesSub = host.frames.listen(_onFrame, onError: (Object _) {});
+    _framesSub = host.frames.listen(
+      _onFrame,
+      onError: (Object _) {
+        if (!_closed) unawaited(close());
+      },
+    );
     _incomingSub = channel.incoming.listen(
       _onIncoming,
       onError: (Object _) => unawaited(close()),
