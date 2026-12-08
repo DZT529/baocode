@@ -40,7 +40,8 @@ class WinInputInjector {
   bool Inject(const uint8_t* payload,
               size_t length,
               const std::vector<WinDisplayInfo>& displays,
-              bool local_yielding = false);
+              bool local_yielding = false,
+              bool map_to_single_secure_display = false);
 
   // Immediately releases remote-held mouse buttons and keyboard keys. Failed
   // releases remain tracked so the owning thread can retry before it exits.
@@ -58,12 +59,14 @@ class WinInputInjector {
   bool InjectInternal(const uint8_t* payload,
                       size_t length,
                       const std::vector<WinDisplayInfo>& displays,
-                      bool local_yielding);
+                      bool local_yielding,
+                      bool map_to_single_secure_display);
   bool SendEvents(INPUT* inputs, uint32_t count);
   void ReleaseHeldInputs();
   bool Fail(uint32_t error);
   const WinDisplayInfo* FindDisplay(uint16_t display_id,
-                                    const std::vector<WinDisplayInfo>& displays) const;
+                                    const std::vector<WinDisplayInfo>& displays,
+                                    bool map_to_single_secure_display) const;
   bool MoveAbsolutePixel(int32_t px, int32_t py);
   bool SendKeyEvent(uint16_t vk, bool extended, bool down);
   bool SendCombo(uint16_t modifier_vk, uint16_t key_vk, bool extended);

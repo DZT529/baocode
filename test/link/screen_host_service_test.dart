@@ -29,6 +29,7 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       height: 982,
       scale: 2.0,
       primary: true,
+      stableId: 'display-builtin',
     ),
     ScreenDisplay(
       id: 1,
@@ -38,8 +39,10 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       scale: 2.0,
       x: 1512,
       active: true,
+      stableId: 'display-studio',
     ),
   ];
+  List<ScreenDisplay> Function(int callIndex)? listDisplaysCallback;
   String clipboardText = 'hello from desktop';
 
   final StreamController<EncodedVideoFrame> framesController =
@@ -48,12 +51,22 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       StreamController<bool>.broadcast();
 
   final List<Map<String, Object?>> startCalls = [];
+  ScreenCaptureResult? captureResult;
+  Future<ScreenCaptureResult> Function(int displayId)? captureCallback;
+  void Function()? onStartCapture;
   final List<Map<String, Object?>> updateCalls = [];
+  final List<String> captureEvents = [];
+  Future<bool> Function(Map<String, Object?> call)? updateCallback;
+  bool updateResult = true;
+  int listDisplaysCalls = 0;
   int stopCalls = 0;
   final List<Uint8List> injectedInputs = [];
   final List<ScreenPermissionKind> openedSettings = [];
 
   VirtualDisplayStatus virtualDisplayStatus = VirtualDisplayStatus.unsupported;
+  Future<VirtualDisplayActionResult> Function(bool enabled)?
+  virtualDisplayToggleResult;
+  VirtualDisplayActionResult? virtualDisplayUninstallResult;
   final List<bool> virtualDisplayToggleCalls = [];
   final List<String> virtualDisplayInstallDirs = [];
   int virtualDisplayUninstallCalls = 0;
@@ -66,6 +79,10 @@ class _FakeBaoScreenHost extends BaoScreenHost {
   ];
   final List<({int displayId, int width, int height})> setResolutionCalls = [];
   bool setResolutionResult = true;
+  bool Function(int displayId, int width, int height, int callIndex)?
+  setResolutionCallback;
+  Future<bool> Function(int displayId, int width, int height, int callIndex)?
+  asyncSetResolutionCallback;
 
   @override
   Future<List<ScreenDisplayMode>> listDisplayModes(int displayId) async =>
@@ -82,7 +99,22 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       width: width,
       height: height,
     ));
-    if (!setResolutionResult) return false;
+    if (asyncSetResolutionCallback case final callback?) {
+      if (!await callback(
+        displayId,
+        width,
+        height,
+        setResolutionCalls.length,
+      )) {
+        return false;
+      }
+    } else if (setResolutionCallback case final callback?) {
+      if (!callback(displayId, width, height, setResolutionCalls.length)) {
+        return false;
+      }
+    } else if (!setResolutionResult) {
+      return false;
+    }
     displayModes = [
       for (final m in displayModes)
         ScreenDisplayMode(
@@ -121,13 +153,16 @@ class _FakeBaoScreenHost extends BaoScreenHost {
   @override
   Future<VirtualDisplayActionResult> uninstallVirtualDisplay() async {
     virtualDisplayUninstallCalls++;
+    final result = virtualDisplayUninstallResult ??
+        const VirtualDisplayActionResult(ok: true);
+    if (!result.ok) return result;
     virtualDisplayStatus = const VirtualDisplayStatus(
       supported: true,
       installed: false,
       serviceRunning: false,
       enabled: false,
     );
-    return const VirtualDisplayActionResult(ok: true);
+    return result;
   }
 
   @override
@@ -135,6 +170,9 @@ class _FakeBaoScreenHost extends BaoScreenHost {
     bool enabled,
   ) async {
     virtualDisplayToggleCalls.add(enabled);
+    final result = await virtualDisplayToggleResult?.call(enabled) ??
+        const VirtualDisplayActionResult(ok: true);
+    if (!result.ok) return result;
     virtualDisplayStatus = VirtualDisplayStatus(
       supported: true,
       installed: virtualDisplayStatus.installed,
@@ -142,7 +180,7 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       enabled: enabled,
     );
     onSetVirtualDisplayEnabled?.call(enabled);
-    return const VirtualDisplayActionResult(ok: true);
+    return result;
   }
 
   @override
@@ -167,7 +205,13 @@ class _FakeBaoScreenHost extends BaoScreenHost {
   }
 
   @override
-  Future<List<ScreenDisplay>> listDisplays() async => displays;
+  Future<List<ScreenDisplay>> listDisplays() async {
+    listDisplaysCalls++;
+    if (listDisplaysCallback case final callback?) {
+      return callback(listDisplaysCalls);
+    }
+    return displays;
+  }
 
   @override
   Future<ScreenCaptureResult> startCapture({
@@ -177,6 +221,7 @@ class _FakeBaoScreenHost extends BaoScreenHost {
     required int fps,
     required int bitrateKbps,
   }) async {
+    captureEvents.add('start');
     startCalls.add({
       'displayId': displayId,
       'maxWidth': maxWidth,
@@ -184,7 +229,10 @@ class _FakeBaoScreenHost extends BaoScreenHost {
       'fps': fps,
       'bitrateKbps': bitrateKbps,
     });
-    return ScreenCaptureResult(ok: true, width: maxWidth, height: maxHeight);
+    onStartCapture?.call();
+    if (captureCallback case final callback?) return callback(displayId);
+    return captureResult ??
+        ScreenCaptureResult(ok: true, width: maxWidth, height: maxHeight);
   }
 
   @override
@@ -196,19 +244,27 @@ class _FakeBaoScreenHost extends BaoScreenHost {
     int? bitrateKbps,
     bool? forceIdr,
   }) async {
-    updateCalls.add({
+    final call = {
       'displayId': ?displayId,
       'maxWidth': ?maxWidth,
       'maxHeight': ?maxHeight,
       'fps': ?fps,
       'bitrateKbps': ?bitrateKbps,
       'forceIdr': ?forceIdr,
-    });
-    return true;
+    };
+    captureEvents.add('update-start');
+    updateCalls.add(call);
+    if (updateCallback case final callback?) {
+      final result = await callback(call);
+      captureEvents.add('update-end');
+      return result;
+    }
+    return updateResult;
   }
 
   @override
   Future<void> stopCapture() async {
+    captureEvents.add('stop');
     stopCalls++;
   }
 
@@ -325,6 +381,46 @@ EncodedVideoFrame _frame({
   nalBytes: Uint8List.fromList(nal),
 );
 
+Future<(ScreenHostService, LinkChannel, List<ScreenPacket>)>
+_openObservedScreenSession(
+  _FakeBaoScreenHost host, {
+  void Function(Object error)? onChannelError,
+}) async {
+  final service = ScreenHostService(host: host, resolutionSettleDelay: Duration.zero)
+    ..configure(allowView: true, allowControl: true);
+  addTearDown(() async {
+    service.dispose();
+    await host.dispose();
+  });
+  final (client, server, _, _) = await _peerPair();
+  addTearDown(() async {
+    await client.close();
+    await server.close();
+  });
+  server.onChannel = (method, params, channel) =>
+      service.handleChannel(server, 'Android phone', params, channel);
+  final channel = await client.openChannel(LinkMethods.screenStream, {
+    'mode': 'preview',
+  });
+  final received = <ScreenPacket>[];
+  final sub = channel.incoming.listen(
+    (bytes) => received.add(ScreenProtocol.decode(bytes)),
+    onError: (Object error) => onChannelError?.call(error),
+  );
+  addTearDown(sub.cancel);
+  await pumpEventQueue();
+  return (service, channel, received);
+}
+
+Future<void> _selectDisplay(LinkChannel channel, int id) async {
+  await channel.sendRaw(
+    ScreenProtocol.encode(
+      StreamConfigPacket(config: ScreenStreamConfig(displayId: id)),
+    ),
+  );
+  await pumpEventQueue();
+}
+
 void main() {
   test('rejects screenStream when allowView is disabled', () async {
     final fakeHost = _FakeBaoScreenHost();
@@ -351,6 +447,334 @@ void main() {
     );
     expect(fakeHost.startCalls, isEmpty);
     expect(service.activeBanner.value, isNull);
+  });
+
+  test('reports privacy recovery blocking capture through the channel handshake', () async {
+    final host = _FakeBaoScreenHost()
+      ..captureResult = const ScreenCaptureResult(
+        ok: false,
+        error: 'capture_denied_170',
+      );
+    final service = ScreenHostService(host: host)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    await expectLater(
+      client.openChannel(LinkMethods.screenStream, {'mode': 'preview'}),
+      throwsA(
+        isA<LinkRemoteException>()
+            .having((error) => error.code, 'code', 'busy')
+            .having(
+              (error) => error.message,
+              'message',
+              allOf(contains('restoration'), contains('capture_denied_170')),
+            ),
+      ),
+    );
+    expect(host.stopCalls, 1);
+    expect(service.isActive, isFalse);
+    expect(service.activeBanner.value, isNull);
+  });
+
+  test('requests a fresh IDR after subscribing to the initial frame stream', () async {
+    late final _FakeBaoScreenHost fakeHost;
+    fakeHost = _FakeBaoScreenHost();
+    fakeHost.onStartCapture = () {
+      // The native worker can publish its first IDR before startCapture
+      // returns. A broadcast stream drops this frame before Dart subscribes.
+      fakeHost.framesController.add(_frame(idr: true, tsMs: 1));
+    };
+    fakeHost.updateCallback = (call) async {
+      if (call['forceIdr'] == true) {
+        expect(fakeHost.framesController.hasListener, isTrue);
+        fakeHost.framesController.add(_frame(idr: true, tsMs: 2));
+      }
+      return true;
+    };
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final received = <ScreenPacket>[];
+    final sub = channel.incoming.listen(
+      (bytes) => received.add(ScreenProtocol.decode(bytes)),
+    );
+    addTearDown(sub.cancel);
+    await pumpEventQueue();
+
+    expect(fakeHost.updateCalls, contains(containsPair('forceIdr', true)));
+    expect(received.first, isA<StatusJsonPacket>());
+    final videoFrames = received.whereType<VideoFramePacket>().toList();
+    expect(videoFrames, hasLength(1));
+    expect(videoFrames.single.isIdr, isTrue);
+    expect(videoFrames.single.tsMs, 2);
+  });
+
+  test('retries the initial IDR until the phone acknowledges its first frame', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    fakeHost.updateCallback = (call) async {
+      if (call['forceIdr'] == true && fakeHost.updateCalls.length == 1) {
+        fakeHost.framesController.add(_frame(idr: true, tsMs: 10));
+      }
+      return true;
+    };
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final received = <ScreenPacket>[];
+    final sub = channel.incoming.listen(
+      (bytes) => received.add(ScreenProtocol.decode(bytes)),
+    );
+    addTearDown(sub.cancel);
+    await pumpEventQueue();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+
+    final firstFrame = received.whereType<VideoFramePacket>().single;
+    expect(fakeHost.updateCalls.length, greaterThanOrEqualTo(2));
+    await channel.sendRaw(
+      ScreenProtocol.encode(
+        FrameAckPacket(lastDecodedSeq: firstFrame.seq, clientTsMs: 300),
+      ),
+    );
+    final acknowledgedCallCount = fakeHost.updateCalls.length;
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+
+    expect(fakeHost.updateCalls.length, acknowledgedCallCount);
+  });
+
+  test('keeps a slow secure-desktop startup alive until the phone ACKs IDR', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    var startupFrameScheduled = false;
+    Timer? startupFrameTimer;
+    fakeHost.updateCallback = (call) async {
+      if (call['forceIdr'] == true && !startupFrameScheduled) {
+        startupFrameScheduled = true;
+        // Model the native worker attaching and producing its first secure
+        // desktop frame after the startup and prefetch delay. The test must
+        // keep the channel open while no frame exists yet.
+        startupFrameTimer = Timer(const Duration(seconds: 18), () {
+          fakeHost.framesController.add(_frame(idr: true, tsMs: 11));
+        });
+      }
+      return true;
+    };
+    addTearDown(() => startupFrameTimer?.cancel());
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final received = <ScreenPacket>[];
+    final sub = channel.incoming.listen(
+      (bytes) => received.add(ScreenProtocol.decode(bytes)),
+    );
+    addTearDown(sub.cancel);
+    await pumpEventQueue();
+
+    await Future<void>.delayed(const Duration(seconds: 17));
+    expect(channel.isClosed, isFalse);
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    await Future<void>.delayed(const Duration(seconds: 2));
+    expect(channel.isClosed, isFalse);
+    final firstFrame = received.whereType<VideoFramePacket>().single;
+    await channel.sendRaw(
+      ScreenProtocol.encode(
+        FrameAckPacket(lastDecodedSeq: firstFrame.seq, clientTsMs: 300),
+      ),
+    );
+    await pumpEventQueue();
+    // Let a retry already in flight at ACK time drain before checking that the
+    // periodic watchdog itself stopped.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final acknowledgedCallCount = fakeHost.updateCalls.length;
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(fakeHost.updateCalls.length, acknowledgedCallCount);
+  });
+
+  test('closes when an initial IDR retry cannot update capture', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    fakeHost.updateCallback = (_) async => fakeHost.updateCalls.length == 1;
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+    await channel.done.timeout(const Duration(seconds: 2));
+    await pumpEventQueue();
+
+    expect(fakeHost.updateCalls, hasLength(2));
+    expect(fakeHost.stopCalls, 1);
+    expect(service.isActive, isFalse);
+  });
+
+  test('closes a session that never produces an initial keyframe', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+
+    await channel.done.timeout(const Duration(seconds: 30));
+    await service.stopAll();
+    await pumpEventQueue();
+    expect(fakeHost.updateCalls.length, greaterThanOrEqualTo(96));
+    expect(fakeHost.stopCalls, 1);
+    expect(service.isActive, isFalse);
+  });
+
+  test('closes promptly when the native frame stream reports an error', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+    await pumpEventQueue();
+
+    fakeHost.framesController.addError(StateError('capture failed'));
+    await channel.done.timeout(const Duration(seconds: 2));
+    await pumpEventQueue();
+
+    expect(fakeHost.stopCalls, 1);
+    expect(service.isActive, isFalse);
+  });
+
+  test('skips an initial IDR retry queued before its session closes', () async {
+    final fakeHost = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: fakeHost)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await fakeHost.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Android phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    await pumpEventQueue();
+    final updateStarted = Completer<void>();
+    final finishUpdate = Completer<bool>();
+    fakeHost.updateCallback = (_) {
+      updateStarted.complete();
+      return finishUpdate.future;
+    };
+    await channel.sendRaw(
+      ScreenProtocol.encode(
+        const StreamConfigPacket(
+          config: ScreenStreamConfig(maxWidth: 800, maxHeight: 600),
+        ),
+      ),
+    );
+    await updateStarted.future.timeout(const Duration(seconds: 2));
+    // The initial IDR timer now queues behind the pending configuration update.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final stop = service.stopAll();
+    await pumpEventQueue();
+    fakeHost.updateCallback = null;
+    finishUpdate.complete(true);
+    await stop;
+
+    expect(fakeHost.updateCalls, hasLength(2));
+    expect(fakeHost.stopCalls, 1);
+    expect(service.isActive, isFalse);
   });
 
   test('rejects screenStream with permissionRequired when OS screen permission is missing', () async {
@@ -459,12 +883,11 @@ void main() {
     );
     await pumpEventQueue();
 
-    expect(fakeHost.updateCalls, isNotEmpty);
-    final lastUpdate = fakeHost.updateCalls.last;
-    expect(lastUpdate['displayId'], 0);
-    expect(lastUpdate['maxWidth'], ScreenStreamProfile.controlLan.maxWidth);
-    expect(lastUpdate['fps'], ScreenStreamProfile.controlLan.fps);
-    expect(lastUpdate['forceIdr'], isTrue);
+    expect(fakeHost.startCalls, hasLength(2));
+    final lastStart = fakeHost.startCalls.last;
+    expect(lastStart['displayId'], 0);
+    expect(lastStart['maxWidth'], ScreenStreamProfile.controlLan.maxWidth);
+    expect(lastStart['fps'], ScreenStreamProfile.controlLan.fps);
 
     expect(service.activeBanner.value?.controlling, isTrue);
     expect(service.activeBanner.value?.displayName, 'Built-in Retina Display');
@@ -484,6 +907,375 @@ void main() {
     expect(statuses.last.status.mode, ScreenMode.control);
     expect(statuses.last.status.activeDisplay, 0);
   });
+
+  test('switches three displays using confirmed native capture targets', () async {
+    const virtualDisplay = ScreenDisplay(
+      id: 3,
+      name: 'Virtual Display',
+      width: 800,
+      height: 600,
+    );
+    final host = _FakeBaoScreenHost();
+    host.displays = [...host.displays, virtualDisplay];
+    host.captureCallback = (id) async {
+      final display = host.displays.singleWhere((d) => d.id == id);
+      return ScreenCaptureResult(
+        ok: true,
+        displayId: id,
+        width: display.width,
+        height: display.height,
+      );
+    };
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    for (final id in [0, 3, 1]) {
+      await _selectDisplay(channel, id);
+      final display = host.displays.singleWhere((d) => d.id == id);
+      final status = received.whereType<StatusJsonPacket>().last.status;
+      expect(status.activeDisplay, id);
+      expect(status.stats!.width, display.width);
+      expect(status.stats!.height, display.height);
+      expect(service.activeBanner.value?.displayName, display.name);
+      host.framesController.add(
+        _frame(idr: true, width: display.width, height: display.height),
+      );
+      await pumpEventQueue();
+      final frame = received.whereType<VideoFramePacket>().last;
+      expect(frame.displayId, id);
+      expect(frame.width, display.width);
+      expect(frame.height, display.height);
+      await channel.sendRaw(
+        ScreenProtocol.encode(
+          FrameAckPacket(lastDecodedSeq: frame.seq, clientTsMs: 100),
+        ),
+      );
+      await pumpEventQueue();
+    }
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0, 3, 1]);
+    expect(host.updateCalls.where((call) => call.containsKey('displayId')), isEmpty);
+  });
+
+  test('reports the actual native display after a redirected switch', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    const redirected = ScreenDisplay(
+      id: 7,
+      name: 'Native Capture Display',
+      width: 1920,
+      height: 1080,
+      primary: true,
+    );
+    host.captureCallback = (id) async {
+      expect(id, 0);
+      host.displays = [redirected];
+      return const ScreenCaptureResult(
+        ok: true,
+        displayId: 7,
+        width: 1280,
+        height: 720,
+      );
+    };
+    await _selectDisplay(channel, 0);
+    final status = received.whereType<StatusJsonPacket>().last.status;
+    expect(status.activeDisplay, 7);
+    expect(status.displays, [redirected]);
+    expect(status.stats!.width, 1280);
+    expect(status.stats!.height, 720);
+    expect(service.activeBanner.value?.displayName, redirected.name);
+    host.framesController.add(_frame(idr: true, width: 1280, height: 720));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>().single.displayId, 7);
+  });
+
+  test('closes the session when native display switching fails', () async {
+    final host = _FakeBaoScreenHost();
+    final channelErrors = <Object>[];
+    final (service, channel, received) = await _openObservedScreenSession(
+      host,
+      onChannelError: channelErrors.add,
+    );
+    host.captureCallback = (_) async =>
+        const ScreenCaptureResult(ok: false, error: 'capture_unavailable');
+    await _selectDisplay(channel, 0);
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 1);
+    await channel.done.timeout(const Duration(seconds: 2));
+    expect(service.isActive, isFalse);
+    expect(service.activeBanner.value, isNull);
+    expect(host.stopCalls, 1);
+    expect(channelErrors, hasLength(1));
+    expect(channelErrors.single, isA<LinkClosedException>());
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+  });
+
+  test('refreshes and rejects removed or unknown display IDs before capture', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    final before = host.listDisplaysCalls;
+    host.displays = [host.displays.last];
+    await _selectDisplay(channel, 0);
+    await _selectDisplay(channel, 999);
+    expect(host.listDisplaysCalls, greaterThanOrEqualTo(before + 2));
+    expect(host.startCalls, hasLength(1));
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 1);
+    expect(service.activeBanner.value?.displayName, 'Studio Display');
+  });
+
+  test('rejects stale display IDs for resolution changes', () async {
+    final host = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: host)
+      ..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final result = await service.setDisplayResolution(
+      displayId: 999,
+      width: 1920,
+      height: 1080,
+    );
+
+    expect(result['ok'], isFalse);
+    expect(result['error'], 'display_changed');
+    expect(host.setResolutionCalls, isEmpty);
+  });
+
+  test('rejects physical resolution changes without a stable monitor identity', () async {
+    final host = _FakeBaoScreenHost()
+      ..displays = const [
+        ScreenDisplay(
+          id: 0,
+          name: 'Built-in Retina Display',
+          width: 1512,
+          height: 982,
+          primary: true,
+        ),
+        ScreenDisplay(
+          id: 1,
+          name: 'Studio Display',
+          width: 2560,
+          height: 1440,
+          x: 1512,
+          active: true,
+        ),
+      ];
+    final service = ScreenHostService(host: host)
+      ..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final result = await service.setDisplayResolution(
+      displayId: 1,
+      width: 1920,
+      height: 1080,
+    );
+
+    expect(result['ok'], isFalse);
+    expect(result['error'], 'display_identity_unavailable');
+    expect(host.setResolutionCalls, isEmpty);
+  });
+
+  test('serializes rapid switches and drops frames while the target is pending', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    final pending = Completer<ScreenCaptureResult>();
+    addTearDown(() {
+      if (!pending.isCompleted) {
+        pending.complete(const ScreenCaptureResult(ok: false));
+      }
+    });
+    host.captureCallback = (id) async {
+      if (id == 0) return pending.future;
+      return const ScreenCaptureResult(
+        ok: true,
+        displayId: 1,
+        width: 1280,
+        height: 720,
+      );
+    };
+    await _selectDisplay(channel, 0);
+    await _selectDisplay(channel, 1);
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0]);
+    expect(service.activeBanner.value?.displayName, 'Studio Display');
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    pending.complete(const ScreenCaptureResult(
+      ok: true,
+      displayId: 0,
+      width: 1024,
+      height: 664,
+    ));
+    await pumpEventQueue();
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0, 1]);
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 1);
+    // The encoder may have emitted its first keyframe before the switch reply.
+    // Its dependent P frames must not reach the phone until a fresh IDR arrives.
+    host.framesController.add(_frame(idr: false, width: 1280, height: 720));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    expect(host.updateCalls.any((call) => call['forceIdr'] == true), isTrue);
+    host.framesController.add(_frame(idr: true, width: 1280, height: 720));
+    await pumpEventQueue();
+    final frame = received.whereType<VideoFramePacket>().single;
+    expect(frame.displayId, 1);
+    expect(frame.width, 1280);
+    expect(frame.height, 720);
+  });
+
+  test('closes instead of labeling frames with an unlisted native display', () async {
+    final host = _FakeBaoScreenHost();
+    final errors = <Object>[];
+    final (service, channel, received) = await _openObservedScreenSession(
+      host,
+      onChannelError: errors.add,
+    );
+    host.captureCallback = (_) async => const ScreenCaptureResult(
+      ok: true,
+      displayId: 7,
+      width: 1280,
+      height: 720,
+    );
+    await _selectDisplay(channel, 0);
+    await pumpEventQueue();
+    expect(channel.isClosed, isTrue);
+    expect(errors.single, isA<LinkClosedException>());
+    expect(service.activeBanner.value, isNull);
+    expect(host.stopCalls, greaterThanOrEqualTo(1));
+    expect(received.whereType<StatusJsonPacket>().every((packet) => packet.status.activeDisplay == 1), isTrue);
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+  });
+
+  test('queues a resolution restart behind a pending display switch', () async {
+    final host = _FakeBaoScreenHost();
+    final (service, channel, received) = await _openObservedScreenSession(host);
+    final pending = Completer<ScreenCaptureResult>();
+    addTearDown(() {
+      if (!pending.isCompleted) {
+        pending.complete(const ScreenCaptureResult(ok: false));
+      }
+    });
+    host.captureCallback = (id) async {
+      if (host.startCalls.length == 2) return pending.future;
+      final display = host.displays.singleWhere((d) => d.id == id);
+      return ScreenCaptureResult(
+        ok: true,
+        displayId: id,
+        width: display.width,
+        height: display.height,
+      );
+    };
+    await _selectDisplay(channel, 0);
+    var resolutionCompleted = false;
+    final resolution = service.setDisplayResolution(
+      displayId: 1,
+      width: 1920,
+      height: 1080,
+    ).then((result) {
+      resolutionCompleted = true;
+      return result;
+    });
+    await pumpEventQueue();
+    expect(host.setResolutionCalls, [(displayId: 1, width: 1920, height: 1080)]);
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0]);
+    expect(resolutionCompleted, isFalse);
+    host.framesController.add(_frame(idr: true));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>(), isEmpty);
+    pending.complete(const ScreenCaptureResult(
+      ok: true,
+      displayId: 0,
+      width: 1512,
+      height: 982,
+    ));
+    expect((await resolution)['ok'], isTrue);
+    await pumpEventQueue();
+    expect(host.startCalls.skip(1).every((call) => call['displayId'] == 0), isTrue);
+    expect(received.whereType<StatusJsonPacket>().last.status.activeDisplay, 0);
+    host.framesController.add(_frame(idr: true, width: 1512, height: 982));
+    await pumpEventQueue();
+    expect(received.whereType<VideoFramePacket>().single.displayId, 0);
+    expect(service.activeBanner.value?.displayName, 'Built-in Retina Display');
+  });
+
+  for (final actualDisplayId in <int?>[7, null]) {
+    test(
+      'refreshes capture display metadata after native topology changes '
+      '(native displayId: $actualDisplayId)',
+      () async {
+        const privacyDisplay = ScreenDisplay(
+          id: 7,
+          name: 'Privacy Display',
+          width: 1920,
+          height: 1080,
+          primary: true,
+        );
+        final fakeHost = _FakeBaoScreenHost()
+          ..captureResult = ScreenCaptureResult(
+            ok: true,
+            width: 1280,
+            height: 720,
+            displayId: actualDisplayId,
+          );
+        fakeHost.onStartCapture = () {
+          fakeHost.displays = [
+            privacyDisplay,
+            // A native-reported display takes precedence even when the old
+            // requested display remains in the refreshed list.
+            if (actualDisplayId != null) fakeHost.displays.last,
+          ];
+        };
+        final service = ScreenHostService(host: fakeHost)
+          ..configure(allowView: true, allowControl: true);
+        addTearDown(() async {
+          service.dispose();
+          await fakeHost.dispose();
+        });
+
+        final (client, server, _, _) = await _peerPair();
+        addTearDown(() async {
+          await client.close();
+          await server.close();
+        });
+        server.onChannel = (method, params, channel) =>
+            service.handleChannel(server, 'iPhone', params, channel);
+
+        final channel = await client.openChannel(LinkMethods.screenStream, {
+          'mode': 'preview',
+        });
+        expect(fakeHost.startCalls.single['displayId'], 1);
+        expect(channel.handshake['activeDisplay'], 7);
+        expect(channel.handshake['width'], 1280);
+        expect(channel.handshake['height'], 720);
+        expect(
+          (channel.handshake['displays'] as List).first,
+          privacyDisplay.toJson(),
+        );
+        expect(service.activeBanner.value?.displayName, 'Privacy Display');
+
+        final received = <ScreenPacket>[];
+        final sub = channel.incoming.listen(
+          (bytes) => received.add(ScreenProtocol.decode(bytes)),
+        );
+        addTearDown(sub.cancel);
+        await pumpEventQueue();
+        final status = received.whereType<StatusJsonPacket>().single.status;
+        expect(status.activeDisplay, 7);
+        expect(status.displays.first, privacyDisplay);
+        expect(status.stats!.width, 1280);
+        expect(status.stats!.height, 720);
+
+        fakeHost.framesController.add(_frame(idr: true, tsMs: 42));
+        await pumpEventQueue();
+        expect(received.whereType<VideoFramePacket>().single.displayId, 7);
+      },
+    );
+  }
 
   test(
     'blocks input when allowControl=false and injects when allowed',
@@ -630,6 +1422,274 @@ void main() {
     expect(fakeHost.stopCalls, 1);
     expect(fakeHost.startCalls, hasLength(2));
     expect(service.activeBanner.value?.deviceName, 'Phone 2');
+  });
+
+  test('serializes overlapping screen setup and keeps only the newest viewer', () async {
+    final host = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: host)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final (client1, server1, _, _) = await _peerPair();
+    final (client2, server2, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client1.close();
+      await server1.close();
+      await client2.close();
+      await server2.close();
+    });
+
+    final firstCapture = Completer<ScreenCaptureResult>();
+    host.captureCallback = (id) async {
+      if (host.startCalls.length == 1) return firstCapture.future;
+      final display = host.displays.singleWhere((display) => display.id == id);
+      return ScreenCaptureResult(
+        ok: true,
+        displayId: id,
+        width: display.width,
+        height: display.height,
+      );
+    };
+    server1.onChannel = (method, params, channel) =>
+        service.handleChannel(server1, 'Phone 1', params, channel);
+    server2.onChannel = (method, params, channel) =>
+        service.handleChannel(server2, 'Phone 2', params, channel);
+
+    final firstOpen = client1.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    await pumpEventQueue();
+    expect(host.startCalls, hasLength(1));
+
+    final secondOpen = client2.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    await pumpEventQueue();
+    expect(host.startCalls, hasLength(1));
+
+    firstCapture.complete(const ScreenCaptureResult(
+      ok: true,
+      displayId: 1,
+      width: 1280,
+      height: 720,
+    ));
+    await expectLater(firstOpen, throwsA(isA<LinkRemoteException>()));
+    final secondChannel = await secondOpen;
+
+    expect(host.startCalls, hasLength(2));
+    expect(host.stopCalls, 1);
+    expect(service.activeBanner.value?.deviceName, 'Phone 2');
+    await secondChannel.close();
+  });
+
+  test('uninstall rechecks for a session created while it waits in setup queue', () async {
+    final host = _FakeBaoScreenHost()
+      ..virtualDisplayStatus = const VirtualDisplayStatus(
+        supported: true,
+        installed: true,
+        serviceRunning: true,
+        enabled: false,
+      );
+    final service = ScreenHostService(host: host)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+
+    final captureGate = Completer<ScreenCaptureResult>();
+    host.captureCallback = (_) => captureGate.future;
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Phone', params, channel);
+
+    final channelFuture = client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    await pumpEventQueue();
+    expect(host.startCalls, hasLength(1));
+
+    final uninstallFuture = service.uninstallVirtualDisplay();
+    await pumpEventQueue();
+    expect(host.virtualDisplayUninstallCalls, 0);
+
+    captureGate.complete(const ScreenCaptureResult(
+      ok: true,
+      displayId: 1,
+      width: 1280,
+      height: 720,
+    ));
+    final channel = await channelFuture;
+    final uninstall = await uninstallFuture;
+
+    expect(uninstall.ok, isFalse);
+    expect(uninstall.error, 'screen_active');
+    expect(host.virtualDisplayUninstallCalls, 0);
+    expect(service.isActive, isTrue);
+    await channel.close();
+  });
+
+  test('waits for capture updates before stopping and reconnecting', () async {
+    final host = _FakeBaoScreenHost();
+    final service = ScreenHostService(host: host)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final (client1, server1, _, _) = await _peerPair();
+    final (client2, server2, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client1.close();
+      await server1.close();
+      await client2.close();
+      await server2.close();
+    });
+    server1.onChannel = (method, params, channel) =>
+        service.handleChannel(server1, 'Phone 1', params, channel);
+    server2.onChannel = (method, params, channel) =>
+        service.handleChannel(server2, 'Phone 2', params, channel);
+
+    final firstChannel = await client1.openChannel(
+      LinkMethods.screenStream,
+      {'mode': 'preview'},
+    );
+    // The handshake can finish before the initial status and IDR request.
+    // Drain startup before blocking a client configuration update below.
+    await pumpEventQueue();
+    expect(host.updateCalls.single, {'forceIdr': true});
+    final updateStarted = Completer<void>();
+    final finishUpdate = Completer<bool>();
+    host.updateCallback = (call) {
+      expect(call['maxWidth'], 800);
+      expect(call['maxHeight'], 600);
+      updateStarted.complete();
+      return finishUpdate.future;
+    };
+    await firstChannel.sendRaw(
+      ScreenProtocol.encode(
+        const StreamConfigPacket(
+          config: ScreenStreamConfig(maxWidth: 800, maxHeight: 600),
+        ),
+      ),
+    );
+    await updateStarted.future.timeout(const Duration(seconds: 2));
+
+    final secondOpen = client2.openChannel(
+      LinkMethods.screenStream,
+      {'mode': 'preview'},
+    );
+    await pumpEventQueue();
+    expect(host.captureEvents, ['start', 'update-start', 'update-start']);
+
+    host.updateCallback = null;
+    finishUpdate.complete(true);
+    final secondChannel = await secondOpen;
+    await pumpEventQueue();
+
+    expect(host.captureEvents, [
+      'start',
+      'update-start',
+      'update-start',
+      'update-end',
+      'stop',
+      'start',
+      'update-start',
+    ]);
+    expect(service.activeBanner.value?.deviceName, 'Phone 2');
+    await secondChannel.close();
+  });
+
+  test('rejects a capture result whose display disappeared during startup', () async {
+    final host = _FakeBaoScreenHost()
+      ..captureCallback = (id) async => const ScreenCaptureResult(
+        ok: true,
+        displayId: 999,
+        width: 1920,
+        height: 1080,
+      );
+    final service = ScreenHostService(host: host)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Phone', params, channel);
+
+    await expectLater(
+      client.openChannel(LinkMethods.screenStream, {'mode': 'preview'}),
+      throwsA(
+        isA<LinkRemoteException>().having(
+          (error) => error.code,
+          'code',
+          'display_changed',
+        ),
+      ),
+    );
+
+    expect(host.stopCalls, 1);
+    expect(service.activeBanner.value, isNull);
+  });
+
+  test('closes the session when a requested display restart fails', () async {
+    final host = _FakeBaoScreenHost();
+    host.captureCallback = (id) async {
+      if (host.startCalls.length == 2) {
+        return const ScreenCaptureResult(
+          ok: false,
+          error: 'capture_restart_failed',
+        );
+      }
+      return ScreenCaptureResult(
+        ok: true,
+        displayId: id,
+        width: 1920,
+        height: 1080,
+      );
+    };
+    final service = ScreenHostService(host: host)..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'Phone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    final incomingSub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(incomingSub.cancel);
+    await channel.sendRaw(
+      ScreenProtocol.encode(
+        const StreamConfigPacket(
+          config: ScreenStreamConfig(displayId: 0),
+        ),
+      ),
+    );
+    await channel.done.timeout(const Duration(seconds: 2));
+
+    expect(host.startCalls.map((call) => call['displayId']), [1, 0]);
+    expect(host.stopCalls, 1);
+    expect(channel.isClosed, isTrue);
+    expect(service.isActive, isFalse);
+    expect(service.activeBanner.value, isNull);
   });
 
   test(
@@ -1048,6 +2108,214 @@ void main() {
     expect(service.virtualDisplayOwned, isFalse);
   });
 
+  test('retries owned virtual display cleanup after a failed disable', () async {
+    final host = _FakeBaoScreenHost()
+      ..displays = const []
+      ..virtualDisplayStatus = const VirtualDisplayStatus(
+        supported: true,
+        installed: true,
+        serviceRunning: true,
+        enabled: false,
+      );
+    var disableAttempts = 0;
+    host.virtualDisplayToggleResult = (enabled) async {
+      if (!enabled && ++disableAttempts == 1) {
+        return const VirtualDisplayActionResult(
+          ok: false,
+          error: 'disable_failed',
+        );
+      }
+      return const VirtualDisplayActionResult(ok: true);
+    };
+    host.onSetVirtualDisplayEnabled = (enabled) {
+      host.displays = enabled
+          ? const [
+              ScreenDisplay(
+                id: 9,
+                name: 'Generic Monitor (VDD by MTT)',
+                width: 1920,
+                height: 1080,
+                primary: true,
+                active: true,
+              ),
+            ]
+          : const [];
+    };
+
+    final service = ScreenHostService(
+      host: host,
+      virtualDisplayPollInterval: const Duration(milliseconds: 5),
+      virtualDisplayReadyTimeout: const Duration(milliseconds: 200),
+      virtualDisplayIdleDisableDelay: const Duration(milliseconds: 10),
+    )..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'preview',
+    });
+    await channel.close();
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+
+    expect(host.virtualDisplayToggleCalls, [true, false, false]);
+    expect(service.virtualDisplayOwned, isFalse);
+  });
+
+  test('waits for an in-flight VDD disable before opening the next session', () async {
+    final host = _FakeBaoScreenHost()
+      ..displays = const []
+      ..virtualDisplayStatus = const VirtualDisplayStatus(
+        supported: true,
+        installed: true,
+        serviceRunning: true,
+        enabled: false,
+      );
+    final disableStarted = Completer<void>();
+    final finishDisable = Completer<void>();
+    var gatedDisable = false;
+    host.virtualDisplayToggleResult = (enabled) async {
+      if (!enabled && !gatedDisable) {
+        gatedDisable = true;
+        disableStarted.complete();
+        await finishDisable.future;
+      }
+      return const VirtualDisplayActionResult(ok: true);
+    };
+    host.onSetVirtualDisplayEnabled = (enabled) {
+      host.displays = enabled
+          ? const [
+              ScreenDisplay(
+                id: 9,
+                name: 'Generic Monitor (VDD by MTT)',
+                width: 1920,
+                height: 1080,
+                primary: true,
+                active: true,
+              ),
+            ]
+          : const [];
+    };
+
+    final service = ScreenHostService(
+      host: host,
+      virtualDisplayPollInterval: const Duration(milliseconds: 5),
+      virtualDisplayReadyTimeout: const Duration(milliseconds: 200),
+      virtualDisplayIdleDisableDelay: Duration.zero,
+    )..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final (client1, server1, _, _) = await _peerPair();
+    final (client2, server2, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client1.close();
+      await server1.close();
+      await client2.close();
+      await server2.close();
+    });
+    server1.onChannel = (method, params, channel) =>
+        service.handleChannel(server1, 'Phone 1', params, channel);
+    server2.onChannel = (method, params, channel) =>
+        service.handleChannel(server2, 'Phone 2', params, channel);
+
+    final firstChannel = await client1.openChannel(
+      LinkMethods.screenStream,
+      {'mode': 'preview'},
+    );
+    await firstChannel.close();
+    await disableStarted.future.timeout(const Duration(seconds: 2));
+
+    final secondOpen = client2.openChannel(
+      LinkMethods.screenStream,
+      {'mode': 'preview'},
+    );
+    await pumpEventQueue();
+    expect(host.startCalls, hasLength(1));
+
+    finishDisable.complete();
+    final secondChannel = await secondOpen;
+    expect(host.virtualDisplayToggleCalls, [true, false, true]);
+    expect(host.startCalls, hasLength(2));
+    expect(service.activeBanner.value?.deviceName, 'Phone 2');
+    await secondChannel.close();
+  });
+
+  test('dispose stops capture before retrying owned virtual display cleanup', () async {
+    final host = _FakeBaoScreenHost()
+      ..displays = const []
+      ..virtualDisplayStatus = const VirtualDisplayStatus(
+        supported: true,
+        installed: true,
+        serviceRunning: true,
+        enabled: false,
+      );
+    var disableAttempts = 0;
+    final stopCallsAtDisable = <int>[];
+    host.virtualDisplayToggleResult = (enabled) async {
+      if (!enabled) {
+        stopCallsAtDisable.add(host.stopCalls);
+        if (++disableAttempts == 1) {
+          return const VirtualDisplayActionResult(
+            ok: false,
+            error: 'disable_failed',
+          );
+        }
+      }
+      return const VirtualDisplayActionResult(ok: true);
+    };
+    host.onSetVirtualDisplayEnabled = (enabled) {
+      host.displays = enabled
+          ? const [
+              ScreenDisplay(
+                id: 9,
+                name: 'Generic Monitor (VDD by MTT)',
+                width: 1920,
+                height: 1080,
+                primary: true,
+                active: true,
+              ),
+            ]
+          : const [];
+    };
+
+    final service = ScreenHostService(
+      host: host,
+      virtualDisplayPollInterval: const Duration(milliseconds: 5),
+      virtualDisplayReadyTimeout: const Duration(milliseconds: 200),
+    )..setAllowView(true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+
+    await client.openChannel(LinkMethods.screenStream, {'mode': 'preview'});
+    service.dispose();
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+
+    expect(host.virtualDisplayToggleCalls, [true, false, false]);
+    expect(stopCallsAtDisable, [1, 1]);
+  });
+
   test(
     'does not touch virtual display when a physical monitor is already present',
     () async {
@@ -1138,4 +2406,306 @@ void main() {
       (displayId: 1, width: 2560, height: 1440),
     ]);
   });
+
+  test('restores resolution to the same monitor after numeric display IDs change', () async {
+    final host = _FakeBaoScreenHost();
+    final originalDisplays = host.displays;
+    final reorderedDisplays = [
+      originalDisplays[0].copyWith(id: 4),
+      originalDisplays[1].copyWith(id: 7),
+    ];
+    host.listDisplaysCallback = (callIndex) =>
+        callIndex >= 5 ? reorderedDisplays : originalDisplays;
+    final service = ScreenHostService(
+      host: host,
+      resolutionSettleDelay: Duration.zero,
+    )..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'control',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+
+    final result = await service.setDisplayResolution(
+      width: 1920,
+      height: 1080,
+    );
+    expect(result['ok'], isTrue);
+    expect(host.startCalls.last['displayId'], 7);
+
+    await channel.close();
+    await pumpEventQueue();
+    expect(host.setResolutionCalls.last, (
+      displayId: 7,
+      width: 2560,
+      height: 1440,
+    ));
+  });
+
+  test('ambiguous monitor identity closes capture and preserves resolution restore', () async {
+    final host = _FakeBaoScreenHost();
+    final originalDisplays = host.displays;
+    final reorderedDisplays = [
+      originalDisplays[0].copyWith(id: 4),
+      originalDisplays[1].copyWith(id: 7),
+    ];
+    final ambiguousDisplays = [
+      originalDisplays[0].copyWith(id: 4),
+      originalDisplays[1].copyWith(id: 7),
+      originalDisplays[1].copyWith(id: 8, name: 'Duplicate Studio Display'),
+    ];
+    host.listDisplaysCallback = (callIndex) =>
+        callIndex >= 5 ? ambiguousDisplays : originalDisplays;
+    final service = ScreenHostService(
+      host: host,
+      resolutionSettleDelay: Duration.zero,
+    )..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'control',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+
+    final result = await service.setDisplayResolution(
+      width: 1920,
+      height: 1080,
+    );
+    await pumpEventQueue();
+    expect(result['ok'], isFalse);
+    expect(host.startCalls, hasLength(1));
+    expect(channel.isClosed, isTrue);
+    expect(host.setResolutionCalls, hasLength(1));
+
+    // The pending original mode survives an ambiguous lookup and can be
+    // applied once the same stable monitor appears uniquely again.
+    host.listDisplaysCallback = (_) => reorderedDisplays;
+    service.dispose();
+    await pumpEventQueue();
+    expect(host.setResolutionCalls.last, (
+      displayId: 7,
+      width: 2560,
+      height: 1440,
+    ));
+  });
+
+  test('reports resolution restart failure and closes the dead capture session', () async {
+    final host = _FakeBaoScreenHost();
+    final service = ScreenHostService(
+      host: host,
+      resolutionSettleDelay: Duration.zero,
+    )..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'control',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+    host.captureCallback = (id) async {
+      if (host.startCalls.length == 2) {
+        return const ScreenCaptureResult(
+          ok: false,
+          error: 'capture_restart_failed',
+        );
+      }
+      return const ScreenCaptureResult(
+        ok: true,
+        displayId: 1,
+        width: 1920,
+        height: 1080,
+      );
+    };
+
+    final result = await service.setDisplayResolution(
+      displayId: 1,
+      width: 1920,
+      height: 1080,
+    );
+    await pumpEventQueue();
+
+    expect(result['ok'], isFalse);
+    expect(result['error'], 'capture_restart_failed');
+    expect(channel.isClosed, isTrue);
+    expect(host.setResolutionCalls, [
+      (displayId: 1, width: 1920, height: 1080),
+      (displayId: 1, width: 2560, height: 1440),
+    ]);
+  });
+
+  test('keeps original resolution snapshot when teardown restore fails', () async {
+    final host = _FakeBaoScreenHost();
+    final service = ScreenHostService(
+      host: host,
+      resolutionSettleDelay: Duration.zero,
+    )..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'control',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+    host.setResolutionCallback = (displayId, width, height, callIndex) =>
+        callIndex != 2;
+
+    final result = await service.setDisplayResolution(
+      displayId: 1,
+      width: 1920,
+      height: 1080,
+    );
+    expect(result['ok'], isTrue);
+    await channel.close();
+    await pumpEventQueue();
+    expect(host.setResolutionCalls, hasLength(2));
+
+    host.setResolutionCallback = null;
+    service.dispose();
+    await pumpEventQueue();
+    expect(host.setResolutionCalls.last, (
+      displayId: 1,
+      width: 2560,
+      height: 1440,
+    ));
+  });
+
+  test('restores original resolution after an in-flight remote change completes', () async {
+    final host = _FakeBaoScreenHost();
+    final service = ScreenHostService(
+      host: host,
+      resolutionSettleDelay: Duration.zero,
+    )..configure(allowView: true, allowControl: true);
+    addTearDown(() async {
+      service.dispose();
+      await host.dispose();
+    });
+    final (client, server, _, _) = await _peerPair();
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
+    server.onChannel = (method, params, channel) =>
+        service.handleChannel(server, 'iPhone', params, channel);
+    final channel = await client.openChannel(LinkMethods.screenStream, {
+      'mode': 'control',
+    });
+    final sub = channel.incoming.listen((_) {}, onError: (Object _) {});
+    addTearDown(sub.cancel);
+
+    final changeStarted = Completer<void>();
+    final finishChange = Completer<bool>();
+    host.asyncSetResolutionCallback = (displayId, width, height, callIndex) {
+      if (callIndex == 1) {
+        changeStarted.complete();
+        return finishChange.future;
+      }
+      return Future.value(true);
+    };
+    final change = service.setDisplayResolution(
+      displayId: 1,
+      width: 1920,
+      height: 1080,
+    );
+    await changeStarted.future;
+
+    await channel.close();
+    finishChange.complete(true);
+    expect((await change)['ok'], isTrue);
+    await pumpEventQueue();
+
+    expect(host.setResolutionCalls, [
+      (displayId: 1, width: 1920, height: 1080),
+      (displayId: 1, width: 2560, height: 1440),
+    ]);
+    expect(
+      host.displayModes.singleWhere((mode) => mode.current).width,
+      2560,
+    );
+  });
+
+  test(
+    'falls back to active display and refreshes display list when opening stream with a removed display ID',
+    () async {
+      final host = _FakeBaoScreenHost();
+      final service = ScreenHostService(host: host)
+        ..configure(allowView: true, allowControl: true);
+      addTearDown(() async {
+        service.dispose();
+        await host.dispose();
+      });
+      final (client, server, _, _) = await _peerPair();
+      addTearDown(() async {
+        await client.close();
+        await server.close();
+      });
+      server.onChannel = (method, params, channel) =>
+          service.handleChannel(server, 'Android', params, channel);
+      final channel = await client.openChannel(LinkMethods.screenStream, {
+        'mode': 'preview',
+        'displayId': 3,
+      });
+      final received = <ScreenPacket>[];
+      final gotStatus = Completer<void>();
+      final sub = channel.incoming.listen((bytes) {
+        final packet = ScreenProtocol.decode(bytes);
+        received.add(packet);
+        if (packet is StatusJsonPacket && !gotStatus.isCompleted) {
+          gotStatus.complete();
+        }
+      }, onError: (Object _) {});
+      addTearDown(() async {
+        await sub.cancel();
+        await channel.close();
+      });
+
+      await gotStatus.future;
+      expect(host.startCalls, hasLength(1));
+      expect(host.startCalls.single['displayId'], 1);
+      final status = received.whereType<StatusJsonPacket>().single.status;
+      expect(status.activeDisplay, 1);
+      expect(status.displays, hasLength(2));
+      expect(service.activeBanner.value?.displayName, 'Studio Display');
+    },
+  );
 }

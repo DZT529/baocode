@@ -1,0 +1,102 @@
+// Pure recovery scheduling checks. Including the broker keeps its policy private;
+// these tests do not start services, query/apply displays, or read recovery files.
+#include "../secure_capture_broker.cpp"
+
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+void Check(bool condition, const char* message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << '\n';
+    std::exit(1);
+  }
+}
+}  // namespace
+
+int main() {
+  using namespace bao_screen;
+  PrivacyGuard guard;
+  guard.worker_image.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  guard.process.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Check(!!guard.worker_image && !!guard.process, "worker lifetime test handles");
+  const HANDLE image_handle = guard.worker_image.get();
+  ReleaseIdlePrivacyWorkerImage(&guard);
+  DWORD flags = 0;
+  Check(guard.worker_image.get() == image_handle &&
+            GetHandleInformation(image_handle, &flags),
+        "running worker retains its image protection");
+  guard.host_pid = 123;
+  guard.owned_vdd = true;
+  guard.recovery.StartAttempt(100);
+  guard.process.reset();  // FinishPrivacy has consumed the worker's exit.
+  ReleaseIdlePrivacyWorkerImage(&guard);
+  SetLastError(ERROR_SUCCESS);
+  Check(!guard.worker_image &&
+            !GetHandleInformation(image_handle, &flags) &&
+            GetLastError() == ERROR_INVALID_HANDLE,
+        "exited worker releases its image handle");
+  Check(guard.host_pid == 123 && guard.owned_vdd &&
+            guard.recovery.attempts == 1 &&
+            guard.recovery.retry_after == 1100,
+        "releasing an exited image preserves recovery ownership and budget");
+  guard.worker_image.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Check(!!guard.worker_image, "failed launch image test handle");
+  ReleaseIdlePrivacyWorkerImage(&guard);
+  Check(!guard.worker_image, "failed launch without a process releases image");
+  guard = PrivacyGuard();
+  Check(!PrivacyRecoveryDue(guard, false, 100), "no pending snapshot");
+  Check(PrivacyRecoveryDue(guard, true, 100),
+        "pending snapshot without a process must recover");
+
+  guard.process.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Check(!!guard.process, "test event creation");
+  Check(!PrivacyRecoveryDue(guard, true, 100),
+        "a live guard must not be replaced");
+  SetEvent(guard.process.get());
+  Check(!PrivacyRecoveryDue(guard, true, 100),
+        "an exited process must be consumed before replacement");
+  guard.process.reset();
+
+  guard.owned_vdd = true;
+  guard.recovery.StartAttempt(100);
+  Check(!PrivacyRecoveryDue(guard, true, 1099), "first retry delay");
+  Check(PrivacyRecoveryDue(guard, true, 1100), "first retry becomes due");
+
+  PrivacyGuard replacement;
+  replacement.recovery = guard.recovery;
+  replacement.owned_vdd = guard.owned_vdd;
+  replacement.recovery.StartAttempt(1100);
+  replacement.recovery.DeferAfterCompletion(4200);  // Failed launch elapsed.
+  guard = std::move(replacement);  // No process was created by the failed launch.
+  Check(guard.recovery.attempts == 2 && guard.owned_vdd,
+        "failed replacement retains budget and VDD ownership");
+  Check(!PrivacyRecoveryDue(guard, true, 5199),
+        "delay survives a failed launch without a process");
+  Check(PrivacyRecoveryDue(guard, true, 5200),
+        "pending snapshot retries after a failed launch");
+
+  guard.recovery.StartAttempt(5200);
+  Check(guard.recovery.attempts == 3 &&
+            !PrivacyRecoveryDue(guard, true, 15199) &&
+            PrivacyRecoveryDue(guard, true, 15200),
+        "recovery backs off after three fast attempts and remains retryable");
+  guard.recovery.StartAttempt(15200);
+  Check(guard.recovery.attempts == 3 &&
+            !PrivacyRecoveryDue(guard, true, 25199) &&
+            PrivacyRecoveryDue(guard, true, 25200),
+        "repeated recovery failures keep the bounded backoff");
+  guard.recovery.DeferAfterCompletion(40000);
+  Check(!PrivacyRecoveryDue(guard, true, 49999) &&
+            PrivacyRecoveryDue(guard, true, 50000),
+        "a long-running failed worker gets a full cooldown after exit");
+  guard.recovery = {};  // Explicit Stop starts a new budget.
+  Check(PrivacyRecoveryDue(guard, true, 50000),
+        "explicit stop permits a fresh recovery budget");
+  guard = PrivacyGuard();  // Completed recovery clears pending ownership/budget.
+  Check(!guard.owned_vdd && guard.recovery.attempts == 0 &&
+            !PrivacyRecoveryDue(guard, false, 50000),
+        "successful recovery clears the budget and ownership");
+  std::cout << "privacy_recovery_test=pass\n";
+  return 0;
+}

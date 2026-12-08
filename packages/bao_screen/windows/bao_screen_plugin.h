@@ -57,8 +57,10 @@ class BaoScreenPlugin : public flutter::Plugin {
                             int32_t* out_width,
                             int32_t* out_height,
                             std::string* error_out);
-  void StopCaptureInternal(bool notify_dart = true);
-  void CaptureLoop(CaptureConfig cfg, WinDisplayInfo target_display);
+  void StopCaptureInternal(bool notify_dart = true,
+                           bool preserve_privacy = false);
+  void CaptureLoop(CaptureConfig cfg, WinDisplayInfo target_display,
+                   bool require_secure_capture, uint64_t generation);
 
   void PostEncodedFrameToUiThread(std::vector<uint8_t> packet, bool is_idr);
   void DrainEncodedFramesOnUiThread();
@@ -114,11 +116,14 @@ class BaoScreenPlugin : public flutter::Plugin {
   uint64_t last_input_log_ms_ = 0;
   std::thread capture_thread_;
   std::atomic<bool> capture_running_{false};
+  std::atomic<uint64_t> capture_generation_{0};
   std::atomic<bool> force_idr_{false};
   std::atomic<int32_t> target_fps_{15};
   std::atomic<int32_t> target_bitrate_kbps_{1500};
   std::atomic<bool> bitrate_dirty_{false};
   CaptureConfig active_config_;
+  bool remote_privacy_active_ = false;
+  std::wstring remote_privacy_device_name_;
 
   // Local-first input yield monitor (runs only while capture is active).
   std::thread input_hook_thread_;

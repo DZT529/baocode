@@ -380,8 +380,8 @@ internal class H264SurfaceDecoder(
                 null
             } ?: return false
 
-            newCodec.start()
             codec = newCodec
+            newCodec.start()
             configuredWidth = width
             configuredHeight = height
             configuredSps = sps.copyOf()

@@ -1,5 +1,8 @@
 #include "win_input.h"
 
+#include "capture_display_selection.h"
+#include "input_event_validation.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -189,22 +192,10 @@ bool WinInputInjector::SendEvents(INPUT* inputs, uint32_t count) {
 
 const WinDisplayInfo* WinInputInjector::FindDisplay(
     uint16_t display_id,
-    const std::vector<WinDisplayInfo>& displays) const {
-  if (displays.empty()) return nullptr;
-  if (display_id != 0) {
-    for (const auto& d : displays) {
-      if (d.id == static_cast<int32_t>(display_id)) {
-        return &d;
-      }
-    }
-  }
-  for (const auto& d : displays) {
-    if (d.active) return &d;
-  }
-  for (const auto& d : displays) {
-    if (d.primary) return &d;
-  }
-  return &displays[0];
+    const std::vector<WinDisplayInfo>& displays,
+    bool map_to_single_secure_display) const {
+  return SelectInputDisplay(displays, static_cast<int32_t>(display_id),
+                            map_to_single_secure_display);
 }
 
 bool WinInputInjector::MoveAbsolutePixel(int32_t px, int32_t py) {
@@ -354,16 +345,19 @@ void WinInputInjector::ReleaseHeldInputs() {
 bool WinInputInjector::Inject(const uint8_t* payload,
                               size_t length,
                               const std::vector<WinDisplayInfo>& displays,
-                              bool local_yielding) {
+                              bool local_yielding,
+                              bool map_to_single_secure_display) {
   last_result_ = {};
-  const bool ok = InjectInternal(payload, length, displays, local_yielding);
+  const bool ok = InjectInternal(payload, length, displays, local_yielding,
+                                 map_to_single_secure_display);
   if (!ok && last_result_.error == ERROR_SUCCESS) Fail(ERROR_INVALID_PARAMETER);
   return ok && last_result_.error == ERROR_SUCCESS;
 }
 
 bool WinInputInjector::InjectInternal(
     const uint8_t* payload, size_t length,
-    const std::vector<WinDisplayInfo>& displays, bool local_yielding) {
+    const std::vector<WinDisplayInfo>& displays, bool local_yielding,
+    bool map_to_single_secure_display) {
   if (!payload || length < 1) return false;
   const uint8_t kind = payload[0];
 
@@ -381,9 +375,13 @@ bool WinInputInjector::InjectInternal(
     case 1: {  // PointerMoveAbs: [1][displayId:u16][x:f32][y:f32]
       if (length < 11) return false;
       const uint16_t display_id = ReadU16LE(payload + 1);
-      const float nx = std::clamp(ReadF32LE(payload + 3), 0.0f, 1.0f);
-      const float ny = std::clamp(ReadF32LE(payload + 7), 0.0f, 1.0f);
-      const WinDisplayInfo* d = FindDisplay(display_id, displays);
+      const float raw_x = ReadF32LE(payload + 3);
+      const float raw_y = ReadF32LE(payload + 7);
+      if (!IsFiniteInputPair(raw_x, raw_y)) return false;
+      const float nx = std::clamp(raw_x, 0.0f, 1.0f);
+      const float ny = std::clamp(raw_y, 0.0f, 1.0f);
+      const WinDisplayInfo* d =
+          FindDisplay(display_id, displays, map_to_single_secure_display);
       if (!d) return false;
       const int32_t px =
           d->x + static_cast<int32_t>(std::lround(nx * std::max<int32_t>(1, d->width - 1)));
@@ -397,17 +395,25 @@ bool WinInputInjector::InjectInternal(
       const uint16_t display_id = ReadU16LE(payload + 1);
       const float dx = ReadF32LE(payload + 3);
       const float dy = ReadF32LE(payload + 7);
-      const WinDisplayInfo* d = FindDisplay(display_id, displays);
+      if (!IsFiniteInputPair(dx, dy)) return false;
+      const WinDisplayInfo* d =
+          FindDisplay(display_id, displays, map_to_single_secure_display);
       if (!d) return false;
       POINT pt = {};
       last_result_.stage = InputInjectionStage::kGetCursorPos;
       SetLastError(ERROR_SUCCESS);
       if (!GetCursorPos(&pt)) return Fail(GetLastError());
+      const double delta_x = std::clamp(
+          static_cast<double>(dx) * static_cast<double>(d->width),
+          -static_cast<double>(d->width), static_cast<double>(d->width));
+      const double delta_y = std::clamp(
+          static_cast<double>(dy) * static_cast<double>(d->height),
+          -static_cast<double>(d->height), static_cast<double>(d->height));
       const int32_t nx = std::clamp<int32_t>(
-          pt.x + static_cast<int32_t>(std::lround(dx * static_cast<float>(d->width))),
+          pt.x + static_cast<int32_t>(std::lround(delta_x)),
           d->x, d->x + std::max<int32_t>(1, d->width) - 1);
       const int32_t ny = std::clamp<int32_t>(
-          pt.y + static_cast<int32_t>(std::lround(dy * static_cast<float>(d->height))),
+          pt.y + static_cast<int32_t>(std::lround(delta_y)),
           d->y, d->y + std::max<int32_t>(1, d->height) - 1);
       return MoveAbsolutePixel(nx, ny);
     }
@@ -420,17 +426,23 @@ bool WinInputInjector::InjectInternal(
       const float x = ReadF32LE(payload + 5);
       const float y = ReadF32LE(payload + 9);
 
-      if (x >= 0.0f && y >= 0.0f) {
-        const WinDisplayInfo* d = FindDisplay(display_id, displays);
-        if (d) {
-          const float cx = std::clamp(x, 0.0f, 1.0f);
-          const float cy = std::clamp(y, 0.0f, 1.0f);
-          const int32_t px =
-              d->x + static_cast<int32_t>(std::lround(cx * std::max<int32_t>(1, d->width - 1)));
-          const int32_t py =
-              d->y + static_cast<int32_t>(std::lround(cy * std::max<int32_t>(1, d->height - 1)));
-          MoveAbsolutePixel(px, py);
-        }
+      const auto position_kind = ClassifyPointerButtonPosition(x, y);
+      if (position_kind == PointerButtonPositionKind::kInvalid) return false;
+      const bool has_position =
+          position_kind == PointerButtonPositionKind::kNormalized;
+      const WinDisplayInfo* d = nullptr;
+      if (display_id != 0 || has_position) {
+        d = FindDisplay(display_id, displays, map_to_single_secure_display);
+        if (!d) return false;
+      }
+      if (has_position) {
+        const float cx = std::clamp(x, 0.0f, 1.0f);
+        const float cy = std::clamp(y, 0.0f, 1.0f);
+        const int32_t px =
+            d->x + static_cast<int32_t>(std::lround(cx * std::max<int32_t>(1, d->width - 1)));
+        const int32_t py =
+            d->y + static_cast<int32_t>(std::lround(cy * std::max<int32_t>(1, d->height - 1)));
+        if (!MoveAbsolutePixel(px, py)) return false;
       }
 
       DWORD flag = 0;
@@ -451,17 +463,15 @@ bool WinInputInjector::InjectInternal(
     }
 
     case 4: {  // PointerScroll: [4][displayId:u16][dx:f32][dy:f32] (or legacy [4][dx:f32][dy:f32])
-      float dx = 0.0f;
-      float dy = 0.0f;
-      if (length >= 11) {
-        dx = ReadF32LE(payload + 3);
-        dy = ReadF32LE(payload + 7);
-      } else if (length >= 9) {
-        dx = ReadF32LE(payload + 1);
-        dy = ReadF32LE(payload + 5);
-      } else {
+      PointerScrollInput scroll;
+      if (!DecodePointerScrollInput(payload, length, &scroll)) return false;
+      if (scroll.has_display_id &&
+          !FindDisplay(scroll.display_id, displays,
+                       map_to_single_secure_display)) {
         return false;
       }
+      const float dx = scroll.dx;
+      const float dy = scroll.dy;
 
       bool sent = false;
       if (std::fabs(dy) > 0.001f) {

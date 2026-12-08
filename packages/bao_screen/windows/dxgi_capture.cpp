@@ -23,9 +23,27 @@ std::string WideToUtf8(const wchar_t* wstr) {
   if (len <= 1) {
     return std::string();
   }
-  std::string out(static_cast<size_t>(len - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
+  // The requested conversion includes the terminating NUL, so the destination
+  // must include it too. Remove it from the returned std::string afterward.
+  std::string out(static_cast<size_t>(len), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr,
+                          nullptr) != len) {
+    return std::string();
+  }
+  out.resize(static_cast<size_t>(len - 1));
   return out;
+}
+
+std::string MonitorStableId(const wchar_t* adapter_name) {
+  if (!adapter_name || !*adapter_name) return {};
+  DISPLAY_DEVICEW monitor = {};
+  monitor.cb = sizeof(monitor);
+  if (!EnumDisplayDevicesW(adapter_name, 0, &monitor,
+                           EDD_GET_DEVICE_INTERFACE_NAME) ||
+      !monitor.DeviceID[0]) {
+    return {};
+  }
+  return WideToUtf8(monitor.DeviceID);
 }
 
 double GetMonitorScale(HMONITOR monitor) {
@@ -138,6 +156,7 @@ BOOL CALLBACK EnumMonitorProc(HMONITOR hmon,
   info.use_gdi = true;
   info.monitor = hmon;
   info.device_name = mi.szDevice;
+  info.stable_id = MonitorStableId(mi.szDevice);
 
   DISPLAY_DEVICEW dd = {};
   dd.cb = sizeof(dd);
@@ -291,6 +310,7 @@ std::vector<WinDisplayInfo> EnumerateDisplays(HWND active_hwnd) {
       if (desc.Monitor && GetMonitorInfoW(desc.Monitor, &mi)) {
         info.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
         info.device_name = mi.szDevice;
+        info.stable_id = MonitorStableId(mi.szDevice);
         DISPLAY_DEVICEW dd = {};
         dd.cb = sizeof(dd);
         if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0) &&
@@ -301,6 +321,7 @@ std::vector<WinDisplayInfo> EnumerateDisplays(HWND active_hwnd) {
         }
       } else {
         info.device_name = desc.DeviceName;
+        info.stable_id = MonitorStableId(desc.DeviceName);
         info.name = WideToUtf8(desc.DeviceName);
       }
 

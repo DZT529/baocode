@@ -27,6 +27,7 @@ struct WinDisplayInfo {
   uint32_t output_index = 0;
   HMONITOR monitor = nullptr;
   std::wstring device_name;
+  std::string stable_id;
 };
 
 struct WinDisplayMode {

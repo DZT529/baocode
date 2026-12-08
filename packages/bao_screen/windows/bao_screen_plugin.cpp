@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 
+#include "capture_display_selection.h"
 #include "mf_h264_encoder.h"
 #include "secure_capture_client.h"
 
@@ -32,6 +34,25 @@ constexpr int32_t kMouseMoveThresholdPx = 20;
 constexpr uint64_t kMouseMoveWindowMs = 300;
 constexpr wchar_t kMsgWindowClassName[] = L"BaoScreenMsgWindowClass";
 constexpr size_t kMaxPendingFrames = 4;
+
+bool RemotePrivacyEnabled() {
+  DWORD enabled = 0;
+  DWORD size = sizeof(enabled);
+  return RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
+                      L"Enabled", RRF_RT_REG_DWORD, nullptr, &enabled,
+                      &size) == ERROR_SUCCESS && enabled != 0;
+}
+
+bool RemotePrivacyLockOnExit() {
+  DWORD lock_on_exit = 1;
+  DWORD size = sizeof(lock_on_exit);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
+                   L"LockOnExit", RRF_RT_REG_DWORD, nullptr, &lock_on_exit,
+                   &size) == ERROR_SUCCESS) {
+    return lock_on_exit != 0;
+  }
+  return true;
+}
 
 void LogCaptureState(const std::string& message) {
   SYSTEMTIME now;
@@ -619,7 +640,41 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
                                            int32_t* out_width,
                                            int32_t* out_height,
                                            std::string* error_out) {
-  StopCaptureInternal();
+  const bool was_privacy_active = remote_privacy_active_;
+  const bool use_privacy = was_privacy_active || RemotePrivacyEnabled();
+  if (!use_privacy && cfg.display_id != 0) {
+    const auto available = EnumerateDisplays(GetFlutterViewHwnd());
+    if (!SelectCaptureDisplay(available, cfg.display_id, false, {})) {
+      if (error_out) *error_out = "Requested display unavailable";
+      return false;
+    }
+  }
+  StopCaptureInternal(/*notify_dart=*/true, /*preserve_privacy=*/true);
+
+  if (use_privacy) {
+    // Reconfirm even an existing session: an earlier stop can time out locally
+    // while the broker subsequently restores and removes its virtual display.
+    // Only retain local ownership on start failure when privacy was already
+    // active or the pipe reply was lost before an explicit broker rejection.
+    std::string start_error;
+    if (!StartRemotePrivacy(&remote_privacy_device_name_, &start_error,
+                            RemotePrivacyLockOnExit())) {
+      if (error_out) *error_out = start_error;
+      LogCaptureState("privacy_start_failed error=" + start_error);
+      if (was_privacy_active ||
+          start_error.rfind("capture_denied_", 0) != 0) {
+        remote_privacy_active_ = true;
+        StopCaptureInternal();
+      }
+      return false;
+    }
+    remote_privacy_active_ = true;
+  }
+  const auto fail_start = [&]() {
+    // A rejected restart leaves no active capture session to own privacy.
+    StopCaptureInternal();
+    return false;
+  };
 
   auto displays = EnumerateDisplays(GetFlutterViewHwnd());
   {
@@ -628,28 +683,18 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
   }
   if (displays.empty()) {
     if (error_out) *error_out = "No displays available";
-    return false;
+    return fail_start();
   }
 
-  const WinDisplayInfo* target = nullptr;
-  if (cfg.display_id > 0) {
-    for (const auto& d : displays) {
-      if (d.id == cfg.display_id) {
-        target = &d;
-        break;
-      }
-    }
-  }
+  const WinDisplayInfo* target = SelectCaptureDisplay(
+      displays, cfg.display_id, remote_privacy_active_,
+      remote_privacy_device_name_);
   if (!target) {
-    for (const auto& d : displays) {
-      if (d.active) {
-        target = &d;
-        break;
-      }
+    if (error_out) {
+      *error_out = remote_privacy_active_ ? "Privacy display unavailable"
+                                        : "Requested display unavailable";
     }
-  }
-  if (!target) {
-    target = &displays[0];
+    return fail_start();
   }
 
   // Probe capture dimensions synchronously so startCapture returns accurate
@@ -699,14 +744,19 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
 
   StartLocalInputMonitor();
 
+  const bool require_secure_capture = remote_privacy_active_;
+  const uint64_t generation = capture_generation_.load();
   std::lock_guard<std::mutex> lock(capture_mutex_);
-  capture_thread_ = std::thread([this, resolved, target_display]() {
-    CaptureLoop(resolved, target_display);
+  capture_thread_ = std::thread([this, resolved, target_display,
+                                 require_secure_capture, generation]() {
+    CaptureLoop(resolved, target_display, require_secure_capture, generation);
   });
   return true;
 }
 
-void BaoScreenPlugin::StopCaptureInternal(bool notify_dart) {
+void BaoScreenPlugin::StopCaptureInternal(bool notify_dart,
+                                          bool preserve_privacy) {
+  capture_generation_.fetch_add(1);
   capture_running_.store(false);
   SetThreadExecutionState(ES_CONTINUOUS);
   StopLocalInputMonitor(notify_dart);
@@ -720,12 +770,29 @@ void BaoScreenPlugin::StopCaptureInternal(bool notify_dart) {
   if (to_join.joinable()) {
     to_join.join();
   }
-  std::lock_guard<std::mutex> qlock(queue_mutex_);
-  pending_frames_.clear();
+  {
+    std::lock_guard<std::mutex> qlock(queue_mutex_);
+    pending_frames_.clear();
+  }
+  if (remote_privacy_active_ && !preserve_privacy) {
+    std::string error;
+    if (StopRemotePrivacy(&error)) {
+      remote_privacy_active_ = false;
+      remote_privacy_device_name_.clear();
+    } else {
+      LogCaptureState("privacy_stop_failed error=" + error);
+      if (error.rfind("capture_denied_", 0) == 0) {
+        remote_privacy_active_ = false;
+        remote_privacy_device_name_.clear();
+      }
+    }
+  }
 }
 
 void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
-                                  WinDisplayInfo target_display) {
+                                  WinDisplayInfo target_display,
+                                  bool require_secure_capture,
+                                  uint64_t generation) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   struct CoGuard {
     ~CoGuard() { CoUninitialize(); }
@@ -739,6 +806,19 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
   std::vector<uint8_t> annexb_buf;
 
   const auto start_tp = std::chrono::steady_clock::now();
+  auto last_secure_frame_tp = start_tp;
+  bool privacy_timed_out = false;
+  const auto privacy_timeout = [&]() {
+    if (!require_secure_capture || !capture_running_.load() ||
+        std::chrono::steady_clock::now() - last_secure_frame_tp <
+            std::chrono::seconds(8)) {
+      return false;
+    }
+    privacy_timed_out = true;
+    capture_running_.store(false);
+    return true;
+  };
+  bool secure_start_seen = false;
   bool force_gdi = target_display.use_gdi;
   int consecutive_dxgi_failures = 0;
   int64_t last_ts_ms = -1;
@@ -750,6 +830,7 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
   };
 
   while (capture_running_.load()) {
+    if (privacy_timeout()) break;
     std::string err;
     nv12_buf.clear();
     annexb_buf.clear();
@@ -759,25 +840,46 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
     }
     const bool secure_mode = secure_capture.Start(
         target_display, cfg.max_width, cfg.max_height, &err);
+    if (secure_mode && !secure_start_seen) {
+      // Starting the SYSTEM-side worker and opening both named pipes can take
+      // several seconds during the Winlogon transition. Start the bounded
+      // frame watchdog after that setup succeeds, while keeping the one-shot
+      // session deadline so repeated failed starts cannot extend it forever.
+      last_secure_frame_tp = std::chrono::steady_clock::now();
+      secure_start_seen = true;
+    }
     {
       std::lock_guard<std::mutex> lock(secure_input_mutex_);
       secure_input_client_ = secure_mode ? secure : nullptr;
     }
     if (secure_mode && !err.empty())
       LogCaptureState("mode=secure input_unavailable error=" + err);
+    if (secure_mode && require_secure_capture &&
+        !secure_capture.input_ready()) {
+      // The frame and input pipes are independent. Keep the secure desktop
+      // visible while reporting that password/control input is unavailable;
+      // InjectInput stays on the secure client and fails closed without a
+      // ready input pipe.
+      if (err.empty()) err = "secure_input_not_ready";
+      report_capture("mode=secure input_not_ready video_only error=" + err);
+    }
     bool prefetched_frame = false;
     if (secure_mode) {
       const auto deadline = std::chrono::steady_clock::now() +
                             std::chrono::seconds(5);
       while (capture_running_.load() &&
              std::chrono::steady_clock::now() < deadline) {
+        if (privacy_timeout()) break;
         bool desktop_changed = false;
         if (!secure_capture.AcquireFrameNV12(100, &nv12_buf,
                                              &prefetched_frame,
                                              &desktop_changed, &err)) {
           break;
         }
-        if (prefetched_frame) break;
+        if (prefetched_frame) {
+          last_secure_frame_tp = std::chrono::steady_clock::now();
+          break;
+        }
       }
       if (!prefetched_frame) {
         if (err.empty()) err = "secure_initial_frame_timeout_1460";
@@ -787,6 +889,11 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
         continue;
       }
     } else {
+      if (require_secure_capture) {
+        report_capture("mode=secure privacy_required start_failed error=" + err);
+        for (int i = 0; i < 20 && capture_running_.load(); ++i) Sleep(25);
+        continue;
+      }
       report_capture("mode=local secure_start_failed error=" + err);
       if (!capture.Initialize(target_display, cfg.max_width,
                               cfg.max_height, force_gdi, &err)) {
@@ -829,6 +936,7 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
                          std::chrono::seconds(1);
 
     while (capture_running_.load()) {
+      if (privacy_timeout()) break;
       const int32_t fps = std::clamp<int32_t>(target_fps_.load(), 1, 60);
       const auto frame_interval = std::chrono::milliseconds(1000 / fps);
       const auto now = std::chrono::steady_clock::now();
@@ -860,6 +968,9 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
                                              &err)) {
           report_capture("mode=secure acquire_failed error=" + err);
           break;
+        }
+        if (had_update) {
+          last_secure_frame_tp = std::chrono::steady_clock::now();
         }
       } else if (!capture.AcquireFrameNV12(timeout_ms, &nv12_buf, &had_update,
                                            &access_lost, &err)) {
@@ -983,6 +1094,12 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
     std::lock_guard<std::mutex> lock(secure_input_mutex_);
     if (secure_input_client_ == secure) secure_input_client_.reset();
   }
+  if (privacy_timed_out) {
+    report_capture("mode=secure privacy_frame_timeout_1460");
+    PostUiCallback(ui_dispatch_, [this, generation]() {
+      if (capture_generation_.load() == generation) StopCaptureInternal();
+    });
+  }
 }
 
 void BaoScreenPlugin::HandleMethodCall(
@@ -1011,6 +1128,10 @@ void BaoScreenPlugin::HandleMethodCall(
     flutter::EncodableList list;
     list.reserve(displays.size());
     for (const auto& d : displays) {
+      if (!IsCaptureDisplaySelectable(d, remote_privacy_active_,
+                                      remote_privacy_device_name_)) {
+        continue;
+      }
       flutter::EncodableMap item;
       item[flutter::EncodableValue("id")] = flutter::EncodableValue(d.id);
       item[flutter::EncodableValue("name")] = flutter::EncodableValue(d.name);
@@ -1024,6 +1145,10 @@ void BaoScreenPlugin::HandleMethodCall(
           flutter::EncodableValue(d.primary);
       item[flutter::EncodableValue("active")] =
           flutter::EncodableValue(d.active);
+      if (!d.stable_id.empty()) {
+        item[flutter::EncodableValue("stableId")] =
+            flutter::EncodableValue(d.stable_id);
+      }
       list.push_back(flutter::EncodableValue(std::move(item)));
     }
     result->Success(flutter::EncodableValue(std::move(list)));
@@ -1041,16 +1166,8 @@ void BaoScreenPlugin::HandleMethodCall(
       std::lock_guard<std::mutex> lock(displays_mutex_);
       cached_displays_ = displays;
     }
-    const WinDisplayInfo* target = nullptr;
-    for (const auto& d : displays) {
-      if (d.id == display_id) {
-        target = &d;
-        break;
-      }
-    }
-    if (!target && !displays.empty()) {
-      target = &displays.front();
-    }
+    const WinDisplayInfo* target =
+        SelectCaptureDisplay(displays, display_id, false, {});
     flutter::EncodableList list;
     if (target) {
       const auto modes = ListDisplayModes(*target);
@@ -1085,16 +1202,8 @@ void BaoScreenPlugin::HandleMethodCall(
       height = GetIntArg(*args, "height", 0);
     }
     auto displays = EnumerateDisplays(GetFlutterViewHwnd());
-    const WinDisplayInfo* target = nullptr;
-    for (const auto& d : displays) {
-      if (d.id == display_id) {
-        target = &d;
-        break;
-      }
-    }
-    if (!target && !displays.empty()) {
-      target = &displays.front();
-    }
+    const WinDisplayInfo* target =
+        SelectCaptureDisplay(displays, display_id, false, {});
     const bool ok =
         target ? SetDisplayResolution(*target, width, height) : false;
     if (ok) {
@@ -1126,6 +1235,10 @@ void BaoScreenPlugin::HandleMethodCall(
     resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
     resp[flutter::EncodableValue("width")] = flutter::EncodableValue(out_w);
     resp[flutter::EncodableValue("height")] = flutter::EncodableValue(out_h);
+    if (ok) {
+      resp[flutter::EncodableValue("displayId")] =
+          flutter::EncodableValue(active_config_.display_id);
+    }
     if (!ok && !err.empty()) {
       resp[flutter::EncodableValue("error")] = flutter::EncodableValue(err);
     }

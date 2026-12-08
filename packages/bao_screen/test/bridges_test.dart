@@ -43,7 +43,7 @@ void main() {
                 },
               ];
             case 'startCapture':
-              return {'ok': true, 'width': 1280, 'height': 720};
+              return {'ok': true, 'width': 1280, 'height': 720, 'displayId': 7};
             case 'updateCapture':
               return true;
             case 'stopCapture':
@@ -101,7 +101,12 @@ void main() {
         );
         expect(
           started,
-          const ScreenCaptureResult(ok: true, width: 1280, height: 720),
+          const ScreenCaptureResult(
+            ok: true,
+            width: 1280,
+            height: 720,
+            displayId: 7,
+          ),
         );
         expect(calls.last.arguments, {
           'displayId': 1,
@@ -132,6 +137,28 @@ void main() {
         await host.dispose();
       },
     );
+
+    test('accepts startCapture responses without a displayId', () async {
+      messenger.setMockMethodCallHandler(controlChannel, (call) async {
+        if (call.method == 'startCapture') {
+          return {'ok': true, 'width': 1280, 'height': 720};
+        }
+        return null;
+      });
+      final host = BaoScreenHost();
+
+      final started = await host.startCapture(
+        displayId: 1,
+        maxWidth: 1280,
+        maxHeight: 720,
+        fps: 30,
+        bitrateKbps: 2500,
+      );
+
+      expect(started.ok, isTrue);
+      expect(started.displayId, isNull);
+      await host.dispose();
+    });
 
     test('decodes incoming encoded_frames BinaryCodec messages', () async {
       final host = BaoScreenHost();

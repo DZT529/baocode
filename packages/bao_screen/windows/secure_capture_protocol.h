@@ -24,7 +24,10 @@ constexpr uint32_t kSecureInputMagic = 0x31495342;
 constexpr uint32_t kSecureInputMaxPayload = 65538;
 constexpr uint32_t kSecureInputLocalYielding = 0x01;
 
-enum class SecureCaptureCommand : uint32_t { kStart = 1, kStop = 2 };
+enum class SecureCaptureCommand : uint32_t {
+  kStart = 1, kStop = 2, kPrivacyStart = 3, kPrivacyStop = 4,
+  kPrivacyInspect = 5
+};
 
 struct SecureCaptureRequest {
   uint32_t magic = kSecureCaptureControlMagic;
