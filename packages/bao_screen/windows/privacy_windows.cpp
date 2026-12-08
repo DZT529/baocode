@@ -452,6 +452,8 @@ DWORD RestoreWindowList(const std::vector<WindowPlacementRecord>& records,
   });
   // All windows share one settle budget. A hung UI thread cannot multiply the
   // wait by the number of windows, and accepted async requests are not success.
+  const HWND prior_foreground =
+      (session_locked && !InputDesktopIsWinlogon()) ? GetForegroundWindow() : nullptr;
   constexpr ULONGLONG budget_ms = 1000;
   constexpr ULONGLONG stable_ms = 200;
   constexpr ULONGLONG retry_ms = 200;
@@ -516,6 +518,10 @@ DWORD RestoreWindowList(const std::vector<WindowPlacementRecord>& records,
       --remaining;
     }
     if (remaining) Sleep(20);
+  }
+  if (prior_foreground && IsWindow(prior_foreground) &&
+      GetForegroundWindow() != prior_foreground) {
+    SetForegroundWindow(prior_foreground);
   }
   return summary->first_error;
 }

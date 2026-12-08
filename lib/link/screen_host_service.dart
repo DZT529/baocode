@@ -768,13 +768,10 @@ class ScreenHostService extends ChangeNotifier {
     if (displays.isEmpty) {
       throw const LinkRemoteException('noDisplay', 'No displays available');
     }
-    final selected = _selectRequestedDisplay(displays, requestedDisplay);
-    if (selected == null) {
-      throw const LinkRemoteException(
-        'display_changed',
-        'The requested display is no longer available',
-      );
-    }
+    // A phone may remember a displayId from before a virtual or external
+    // display detached (or send 0 for default). Fall back to the active/primary
+    // display so opening the stream succeeds and refreshes the phone's list.
+    final selected = _pickDisplay(displays, requestedDisplay);
 
     final initialMode = ScreenMode.fromName(params['mode'] as String?);
     final linkPath = await peer.connection.path();
@@ -1139,21 +1136,6 @@ class ScreenHostService extends ChangeNotifier {
     return displays.first;
   }
 
-  static ScreenDisplay? _selectRequestedDisplay(
-    List<ScreenDisplay> displays,
-    Object? requested,
-  ) {
-    if (requested == null || requested == 'active') {
-      return _pickDisplay(displays, null);
-    }
-    final id = switch (requested) {
-      num value => value.toInt(),
-      String value => int.tryParse(value),
-      _ => null,
-    };
-    if (id == null) return null;
-    return _findDisplay(displays, id);
-  }
 
   static ScreenDisplay? _findDisplay(List<ScreenDisplay> displays, int id) {
     for (final display in displays) {

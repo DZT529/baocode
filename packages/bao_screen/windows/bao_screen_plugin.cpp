@@ -43,6 +43,17 @@ bool RemotePrivacyEnabled() {
                       &size) == ERROR_SUCCESS && enabled != 0;
 }
 
+bool RemotePrivacyLockOnExit() {
+  DWORD lock_on_exit = 1;
+  DWORD size = sizeof(lock_on_exit);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
+                   L"LockOnExit", RRF_RT_REG_DWORD, nullptr, &lock_on_exit,
+                   &size) == ERROR_SUCCESS) {
+    return lock_on_exit != 0;
+  }
+  return true;
+}
+
 void LogCaptureState(const std::string& message) {
   SYSTEMTIME now;
   GetLocalTime(&now);
@@ -646,7 +657,8 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
     // Only retain local ownership on start failure when privacy was already
     // active or the pipe reply was lost before an explicit broker rejection.
     std::string start_error;
-    if (!StartRemotePrivacy(&remote_privacy_device_name_, &start_error)) {
+    if (!StartRemotePrivacy(&remote_privacy_device_name_, &start_error,
+                            RemotePrivacyLockOnExit())) {
       if (error_out) *error_out = start_error;
       LogCaptureState("privacy_start_failed error=" + start_error);
       if (was_privacy_active ||

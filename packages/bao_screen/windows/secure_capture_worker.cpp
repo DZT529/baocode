@@ -1564,8 +1564,9 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
   bao_screen::PrivacyDisplay display;
   BoundHost host;
   bool enabled = state->enabled_vdd != 0;
+  const bool lock_session = state->lock_on_exit != 0;
   if (recovery) {
-    error = bao_screen::PrivacyDisplay::Recover(true);
+    error = bao_screen::PrivacyDisplay::Recover(lock_session);
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
       error = ERROR_SUCCESS;
   } else {
@@ -1587,11 +1588,11 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
       while (WaitForMultipleObjects(3, waits, FALSE, 500) == WAIT_TIMEOUT) {
         if (host.Check() != ERROR_SUCCESS) break;
       }
-      error = display.Restore(true);
+      error = display.Restore(lock_session);
     } else {
       // Begin rolls back on failure. Recover also handles a retained snapshot
       // when that rollback failed, before any owned VDD is disabled.
-      const DWORD restored = bao_screen::PrivacyDisplay::Recover(true);
+      const DWORD restored = bao_screen::PrivacyDisplay::Recover(lock_session);
       if (restored != ERROR_FILE_NOT_FOUND && restored != ERROR_PATH_NOT_FOUND)
         error = restored;
       else error = ERROR_SUCCESS;

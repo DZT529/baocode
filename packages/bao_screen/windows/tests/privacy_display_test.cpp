@@ -773,6 +773,13 @@ void TestSecureWindowRestoreRetry() {
       window_calls == 1 && bind_calls == 0 && lock_calls == 0 &&
       last_window_session_locked,
       "already bound topology lock restores maximized windows in one pass without double lock");
+  window_results = {ERROR_SUCCESS};
+  window_calls = bind_calls = lock_calls = 0;
+  last_window_session_locked = false;
+  Check(RestoreWindowsOnDesktop(original, false, &summary, false, true) == ERROR_SUCCESS &&
+      window_calls == 1 && bind_calls == 0 && lock_calls == 0 &&
+      last_window_session_locked,
+      "explicit unlocked privacy exit restores maximized windows without locking");
   g_request_session_lock = saved_lock_requester;
   fake_secure_desktop = true;
   for (HDESK desktop : desktops) Check(TestCloseDesktop(desktop), "close fake desktop");

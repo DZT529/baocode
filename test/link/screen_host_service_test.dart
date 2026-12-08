@@ -2663,4 +2663,49 @@ void main() {
       2560,
     );
   });
+
+  test(
+    'falls back to active display and refreshes display list when opening stream with a removed display ID',
+    () async {
+      final host = _FakeBaoScreenHost();
+      final service = ScreenHostService(host: host)
+        ..configure(allowView: true, allowControl: true);
+      addTearDown(() async {
+        service.dispose();
+        await host.dispose();
+      });
+      final (client, server, _, _) = await _peerPair();
+      addTearDown(() async {
+        await client.close();
+        await server.close();
+      });
+      server.onChannel = (method, params, channel) =>
+          service.handleChannel(server, 'Android', params, channel);
+      final channel = await client.openChannel(LinkMethods.screenStream, {
+        'mode': 'preview',
+        'displayId': 3,
+      });
+      final received = <ScreenPacket>[];
+      final gotStatus = Completer<void>();
+      final sub = channel.incoming.listen((bytes) {
+        final packet = ScreenProtocol.decode(bytes);
+        received.add(packet);
+        if (packet is StatusJsonPacket && !gotStatus.isCompleted) {
+          gotStatus.complete();
+        }
+      }, onError: (Object _) {});
+      addTearDown(() async {
+        await sub.cancel();
+        await channel.close();
+      });
+
+      await gotStatus.future;
+      expect(host.startCalls, hasLength(1));
+      expect(host.startCalls.single['displayId'], 1);
+      final status = received.whereType<StatusJsonPacket>().single.status;
+      expect(status.activeDisplay, 1);
+      expect(status.displays, hasLength(2));
+      expect(service.activeBanner.value?.displayName, 'Studio Display');
+    },
+  );
 }

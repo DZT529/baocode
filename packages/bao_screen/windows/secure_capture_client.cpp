@@ -247,7 +247,8 @@ bool ValidFramePipe(const wchar_t (&name)[128]) {
 
 }  // namespace
 
-bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out) {
+bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out,
+                        bool lock_on_exit) {
   if (error_out) error_out->clear();
   if (!device_name) {
     SetError(error_out, "privacy_parameters", ERROR_INVALID_PARAMETER);
@@ -256,6 +257,7 @@ bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out) {
   device_name->clear();
   SecureCaptureRequest request;
   request.command = SecureCaptureCommand::kPrivacyStart;
+  request.frame_rate = lock_on_exit ? 1u : 0u;
   SecureCaptureReply reply;
   DWORD broker_pid = 0;
   if (!SendControl(request, &reply, &broker_pid, error_out)) {

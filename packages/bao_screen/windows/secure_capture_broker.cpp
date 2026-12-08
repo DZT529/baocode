@@ -121,6 +121,7 @@ struct PrivacyGuard {
   std::wstring device_name;
   PrivacyRecoveryBudget recovery;
   bool owned_vdd = false;
+  bool lock_on_exit = true;
   Handle owner;
   Handle host_image;
   Handle process;
@@ -792,6 +793,7 @@ DWORD LaunchPrivacy(Caller* caller, PrivacyGuard* guard, bool recovery,
   initial.broker_pid = GetCurrentProcessId();
   initial.host_pid = recovery || inspect ? 0 : caller->pid;
   initial.enabled_vdd = owned_vdd ? 1u : 0u;
+  initial.lock_on_exit = guard->lock_on_exit ? 1u : 0u;
   std::memcpy(state, &initial, sizeof(initial));
   UnmapViewOfFile(state);
   const std::wstring command = L"\"" + executable + L"\" " +
@@ -940,6 +942,7 @@ DWORD FinishPrivacy(PrivacyGuard* guard, bool retry_recovery = false,
     replacement.recovery = guard->recovery;
     replacement.recovery.StartAttempt(GetTickCount64());
     replacement.owned_vdd = guard->owned_vdd;
+    replacement.lock_on_exit = guard->lock_on_exit;
     error = LaunchPrivacy(&recovery, &replacement, true,
                            replacement.owned_vdd);
     if (!error && WaitForSingleObject(replacement.process.get(), 1000) !=
@@ -1174,6 +1177,7 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
                 WaitForSingleObject(privacy.process.get(), 0) != WAIT_TIMEOUT)
               reply.error_code = ERROR_BUSY;
           } else {
+            privacy.lock_on_exit = request.frame_rate != 0;
             reply.error_code = LaunchPrivacy(&caller, &privacy, false);
             if (reply.error_code)
               FinishPrivacy(&privacy, true, L"start-failed");

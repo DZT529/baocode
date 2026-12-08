@@ -894,8 +894,10 @@ DWORD RestoreTopologyIfNeeded(Snapshot* original, bool lock_session,
 DWORD RestoreWindowsOnDesktop(const std::vector<WindowPlacementRecord>& original,
                              bool lock_session,
                              PrivacyWindowRestoreSummary* windows,
-                             bool secure_desktop_bound = false) {
-  DWORD error = RestorePrivacyWindows(original, windows, secure_desktop_bound);
+                             bool secure_desktop_bound = false,
+                             bool allow_unlocked_maximize = false) {
+  DWORD error = RestorePrivacyWindows(
+      original, windows, secure_desktop_bound || allow_unlocked_maximize);
   if (error != ERROR_NOT_SUPPORTED || !lock_session || secure_desktop_bound)
     return error;
   // A saved maximized window cannot be restored without activating it while
@@ -947,7 +949,8 @@ DWORD RestoreOnDesktop(bool lock_session) {
        SessionLocked(WTSGetActiveConsoleSessionId()));
   PrivacyWindowRestoreSummary windows;
   const DWORD window_error = RestoreWindowsOnDesktop(
-      original.windows, lock_for_windows, &windows, secure_desktop_bound);
+      original.windows, lock_for_windows, &windows, secure_desktop_bound,
+      !lock_session);
   if (window_error) {
     wchar_t message[192] = {};
     swprintf_s(message, L"BaoCode privacy window restore: error=%lu restored=%u new=%u failed=%u\n",
