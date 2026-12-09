@@ -133,6 +133,32 @@ int main() {
     Check(ValidRequest(req), "bounded auto-unlock secret accepted");
     req.max_width = 300;
     Check(!ValidRequest(req), "oversized auto-unlock secret rejected");
+
+    wchar_t tmp_dir[MAX_PATH] = {};
+    const DWORD tlen = GetTempPathW(MAX_PATH, tmp_dir);
+    Check(tlen > 0 && tlen < MAX_PATH, "temp path available");
+    const std::wstring atomic_test_path =
+        std::wstring(tmp_dir) + L"baocode-atomic-secret-" +
+        std::to_wstring(GetCurrentProcessId()) + L".bin";
+    const BYTE v1[] = {1, 2, 3, 4, 5};
+    const BYTE v2[] = {9, 8, 7};
+    DeleteFileW(atomic_test_path.c_str());
+    // Note: setting owner to BA/SY requires elevation; test atomic write when elevated,
+    // or verify clean failure without leaving .tmp residue when non-elevated.
+    const bool wrote1 = WriteRestrictedBlobAtomic(atomic_test_path, v1, sizeof(v1));
+    Check(GetFileAttributesW((atomic_test_path + L".tmp").c_str()) ==
+              INVALID_FILE_ATTRIBUTES,
+          "atomic writer leaves no .tmp residue");
+    if (wrote1) {
+      Check(WriteRestrictedBlobAtomic(atomic_test_path, v2, sizeof(v2)),
+            "atomic overwrite succeeds");
+      std::vector<BYTE> read_back;
+      Check(ReadAutoUnlockFileBytes(atomic_test_path, &read_back) == ERROR_SUCCESS &&
+                read_back.size() == sizeof(v2) &&
+                std::memcmp(read_back.data(), v2, sizeof(v2)) == 0,
+            "atomic overwrite replaces exact payload");
+      DeleteFileW(atomic_test_path.c_str());
+    }
   }
   std::cout << "privacy_recovery_test=pass\n";
   return 0;

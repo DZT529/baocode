@@ -130,6 +130,7 @@ struct PrivacyGuard {
   Handle worker_image;
   Handle stop;
   Handle ready;
+  Handle unlock;
   Handle mapping;
 };
 
@@ -359,6 +360,76 @@ bool EnsureServiceDirectory(std::wstring* directory) {
     return false;
   }
   return Protect(dir.get(), true);
+}
+
+bool WriteRestrictedBlobAtomic(const std::wstring& path,
+                               const BYTE* data,
+                               size_t size) {
+  if (!data || size == 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
+  }
+  const wchar_t* kRestrictedSddl = L"O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          kRestrictedSddl, SDDL_REVISION_1, &sd, nullptr)) {
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+  const std::wstring tmp_path = path + L".tmp";
+  DeleteFileW(tmp_path.c_str());
+  Handle tmp(CreateFileW(tmp_path.c_str(),
+                         GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                         0, &sa, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr));
+  DWORD err = GetLastError();
+  if (!tmp || !IsRegularFile(tmp.get())) {
+    LocalFree(sd);
+    if (tmp) {
+      tmp.reset();
+      DeleteFileW(tmp_path.c_str());
+    }
+    SetLastError(err ? err : ERROR_ACCESS_DENIED);
+    return false;
+  }
+  DWORD written = 0;
+  const BOOL wrote = WriteFile(tmp.get(), data, static_cast<DWORD>(size),
+                               &written, nullptr) &&
+                     written == size && FlushFileBuffers(tmp.get());
+  err = GetLastError();
+  tmp.reset();
+  if (!wrote) {
+    DeleteFileW(tmp_path.c_str());
+    LocalFree(sd);
+    SetLastError(err ? err : ERROR_WRITE_FAULT);
+    return false;
+  }
+  if (!MoveFileExW(tmp_path.c_str(), path.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    err = GetLastError();
+    DeleteFileW(tmp_path.c_str());
+    LocalFree(sd);
+    SetLastError(err ? err : ERROR_ACCESS_DENIED);
+    return false;
+  }
+  Handle final_file(CreateFileW(
+      path.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_SHARE_READ,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (final_file) {
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    BOOL defaulted = FALSE, present = FALSE;
+    if (GetSecurityDescriptorOwner(sd, &owner, &defaulted) &&
+        GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted)) {
+      SetSecurityInfo(final_file.get(), SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                          PROTECTED_DACL_SECURITY_INFORMATION,
+                      owner, nullptr, dacl, nullptr);
+    }
+  }
+  LocalFree(sd);
+  return true;
 }
 
 bool CreateProtectedFile(const std::wstring& path, Handle* file) {
@@ -789,11 +860,14 @@ DWORD LaunchPrivacy(Caller* caller, PrivacyGuard* guard, bool recovery,
                                  (name + L"-stop").c_str()));
   guard->ready.reset(CreateEventW(&attributes, TRUE, FALSE,
                                   (name + L"-ready").c_str()));
+  guard->unlock.reset(CreateEventW(&attributes, FALSE, FALSE,
+                                   (name + L"-unlock").c_str()));
   guard->mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, &attributes,
       PAGE_READWRITE, 0, sizeof(PrivacyGuardState), (name + L"-state").c_str()));
   const DWORD objects_error = ErrorOr(ERROR_ACCESS_DENIED);
   LocalFree(descriptor);
-  if (!guard->stop || !guard->ready || !guard->mapping) return objects_error;
+  if (!guard->stop || !guard->ready || !guard->unlock || !guard->mapping)
+    return objects_error;
   auto* state = static_cast<PrivacyGuardState*>(MapViewOfFile(
       guard->mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
       sizeof(PrivacyGuardState)));
@@ -1230,19 +1304,11 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
               secret.Clear();
               if (!reply.error_code) {
                 std::wstring dir;
-                Handle out_file;
                 if (!EnsureServiceDirectory(&dir) ||
-                    !CreateProtectedFile(dir + L"\\" + kAutoUnlockFileName, &out_file)) {
+                    !WriteRestrictedBlobAtomic(
+                        dir + L"\\" + kAutoUnlockFileName, sealed.data(),
+                        sealed.size())) {
                   reply.error_code = ErrorOr(ERROR_ACCESS_DENIED);
-                } else {
-                  DWORD written = 0;
-                  if (!WriteFile(out_file.get(), sealed.data(),
-                                 static_cast<DWORD>(sealed.size()), &written,
-                                 nullptr) ||
-                      written != sealed.size() ||
-                      !FlushFileBuffers(out_file.get())) {
-                    reply.error_code = ErrorOr(ERROR_WRITE_FAULT);
-                  }
                 }
               }
             }
@@ -1260,8 +1326,12 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
           if (privacy.process || HasPrivacyRecoveryWork(privacy)) {
             if (privacy.host_pid != caller.pid || privacy.device_name.empty() ||
                 !privacy.process ||
-                WaitForSingleObject(privacy.process.get(), 0) != WAIT_TIMEOUT)
+                WaitForSingleObject(privacy.process.get(), 0) != WAIT_TIMEOUT) {
               reply.error_code = ERROR_BUSY;
+            } else if ((request.frame_rate & kPrivacyFlagAutoUnlock) != 0 &&
+                       privacy.unlock) {
+              SetEvent(privacy.unlock.get());
+            }
           } else {
             privacy.lock_on_exit = (request.frame_rate & kPrivacyFlagLockOnExit) != 0;
             privacy.auto_unlock = (request.frame_rate & kPrivacyFlagAutoUnlock) != 0;

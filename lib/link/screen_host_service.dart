@@ -141,7 +141,10 @@ class ScreenHostService extends ChangeNotifier {
     if (_disposed) return null;
     if (_host case final host?) return host;
     try {
-      return _host = MethodChannelBaoScreenHost();
+      final created = MethodChannelBaoScreenHost();
+      _host = created;
+      unawaited(created.setRemoteControlAllowed(allowControl));
+      return created;
     } on FlutterError {
       // Pure Dart unit tests without an initialized ServicesBinding.
       return null;

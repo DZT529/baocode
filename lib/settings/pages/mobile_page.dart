@@ -54,6 +54,7 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
   /// phones are connected, for their round trips.
   Timer? _ticker;
 
+  int _privacyConfigRevision = 0;
   bool _privacySupported = false;
   bool _privacyEnabled = false;
   bool _privacyLockOnExit = true;
@@ -678,8 +679,9 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
   }
 
   Future<void> _refreshPrivacyConfig() async {
+    final rev = _privacyConfigRevision;
     final cfg = await _host.screenHost.getRemotePrivacyConfig();
-    if (!mounted) return;
+    if (!mounted || rev != _privacyConfigRevision) return;
     setState(() {
       _privacySupported = cfg['supported'] == true;
       _privacyEnabled = cfg['enabled'] == true;
@@ -695,6 +697,7 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
     bool? lockOnExit,
     bool? autoUnlock,
   }) async {
+    _privacyConfigRevision++;
     setState(() {
       if (enabled != null) _privacyEnabled = enabled;
       if (lockOnExit != null) _privacyLockOnExit = lockOnExit;

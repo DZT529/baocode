@@ -1,4 +1,5 @@
 #include "bao_screen_plugin.h"
+#include "auto_unlock_credential.h"
 
 #include <shellapi.h>
 
@@ -851,7 +852,7 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
   const auto privacy_timeout = [&]() {
     if (!require_secure_capture || !capture_running_.load() ||
         std::chrono::steady_clock::now() - last_secure_frame_tp <
-            std::chrono::seconds(8)) {
+            std::chrono::seconds(20)) {
       return false;
     }
     privacy_timed_out = true;
@@ -1009,7 +1010,7 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
           report_capture("mode=secure acquire_failed error=" + err);
           break;
         }
-        if (had_update) {
+        if (had_update || !nv12_buf.empty()) {
           last_secure_frame_tp = std::chrono::steady_clock::now();
         }
       } else if (!capture.AcquireFrameNV12(timeout_ms, &nv12_buf, &had_update,
@@ -1646,7 +1647,7 @@ void BaoScreenPlugin::HandleMethodCall(
   }
 
   if (method == "setRemotePrivacyUnlockCredential") {
-    std::vector<wchar_t> wide_secret;
+    auto secret_holder = std::make_shared<SecureWCharBuffer>();
     bool skip_verify = false;
     if (const auto* args =
             std::get_if<flutter::EncodableMap>(method_call.arguments())) {
@@ -1658,16 +1659,16 @@ void BaoScreenPlugin::HandleMethodCall(
             const int wlen = MultiByteToWideChar(
                 CP_UTF8, 0, s->data(), static_cast<int>(s->size()), nullptr, 0);
             if (wlen > 0 && wlen <= 256) {
-              wide_secret.resize(static_cast<size_t>(wlen));
+              secret_holder->chars.resize(static_cast<size_t>(wlen));
               MultiByteToWideChar(CP_UTF8, 0, s->data(),
                                   static_cast<int>(s->size()),
-                                  wide_secret.data(), wlen);
+                                  secret_holder->chars.data(), wlen);
             }
           }
         }
       }
     }
-    if (wide_secret.empty()) {
+    if (secret_holder->chars.empty()) {
       flutter::EncodableMap resp;
       resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
       resp[flutter::EncodableValue("error")] =
@@ -1679,17 +1680,12 @@ void BaoScreenPlugin::HandleMethodCall(
         std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
             std::move(result));
     auto dispatch = ui_dispatch_;
-    auto secret_holder =
-        std::make_shared<std::vector<wchar_t>>(std::move(wide_secret));
     std::thread([shared_result, dispatch, secret_holder, skip_verify]() {
       std::string err;
       const bool ok = SetRemoteAutoUnlockCredential(
-          secret_holder->data(), secret_holder->size(), skip_verify, &err);
-      if (!secret_holder->empty()) {
-        SecureZeroMemory(secret_holder->data(),
-                         secret_holder->size() * sizeof(wchar_t));
-        secret_holder->clear();
-      }
+          secret_holder->chars.data(), secret_holder->chars.size(), skip_verify,
+          &err);
+      secret_holder->Clear();
       PostUiCallback(dispatch, [shared_result, ok, err]() {
         flutter::EncodableMap resp;
         resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);

@@ -116,7 +116,7 @@ class BaoScreenPlugin : public flutter::Plugin {
   uint64_t last_input_log_ms_ = 0;
   std::thread capture_thread_;
   std::atomic<bool> capture_running_{false};
-  std::atomic<bool> remote_control_allowed_{true};
+  std::atomic<bool> remote_control_allowed_{false};
   std::atomic<uint64_t> capture_generation_{0};
   std::atomic<bool> force_idr_{false};
   std::atomic<int32_t> target_fps_{15};

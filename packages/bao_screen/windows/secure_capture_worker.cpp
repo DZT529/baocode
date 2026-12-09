@@ -1565,16 +1565,16 @@ void TryAutoUnlockPrivacySession(DWORD session,
       if (bind_current_input_desktop(&desk)) {
         send_vk_tap(VK_SPACE);
       }
-      const ULONGLONG curtain_deadline = GetTickCount64() + 3000;
+      const ULONGLONG curtain_started = GetTickCount64();
       bool sent_fallback = false;
-      while (GetTickCount64() < curtain_deadline) {
+      while (GetTickCount64() - curtain_started < 3000) {
         if (aborted(80)) return;
         if (!IsSessionCurrentlyLocked(session)) return;
         if (InputDesktopName(&desk) == ERROR_SUCCESS &&
             _wcsicmp(desk.c_str(), L"Winlogon") == 0) {
           break;
         }
-        if (!sent_fallback && curtain_deadline - GetTickCount64() < 1800) {
+        if (!sent_fallback && GetTickCount64() - curtain_started >= 1200) {
           sent_fallback = true;
           if (bind_current_input_desktop(&desk)) send_vk_tap(VK_RETURN);
         }
@@ -1597,8 +1597,23 @@ void TryAutoUnlockPrivacySession(DWORD session,
       return;
     }
 
-    // Clear any stray character captured during curtain dismissal.
+    // Release any stuck modifier keys and clear any stray character.
     {
+      const WORD mods[] = {VK_LSHIFT, VK_RSHIFT, VK_LCONTROL,
+                           VK_RCONTROL, VK_LMENU, VK_RMENU};
+      INPUT mod_ups[6] = {};
+      for (size_t m = 0; m < 6; ++m) {
+        mod_ups[m].type = INPUT_KEYBOARD;
+        mod_ups[m].ki.wVk = mods[m];
+        mod_ups[m].ki.dwFlags = KEYEVENTF_KEYUP |
+            ((mods[m] == VK_RCONTROL || mods[m] == VK_RMENU)
+                 ? KEYEVENTF_EXTENDEDKEY
+                 : 0);
+        mod_ups[m].ki.dwExtraInfo =
+            static_cast<ULONG_PTR>(bao_screen::kBaoInjectExtraInfo);
+      }
+      SendInput(6, mod_ups, sizeof(INPUT));
+
       INPUT clear_inputs[4] = {};
       clear_inputs[0].type = INPUT_KEYBOARD;
       clear_inputs[0].ki.wVk = VK_CONTROL;
@@ -1718,6 +1733,8 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
   Handle stop(OpenEventW(SYNCHRONIZE, FALSE, (name + L"-stop").c_str()));
   Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE,
                           (name + L"-ready").c_str()));
+  Handle unlock_evt(OpenEventW(SYNCHRONIZE, FALSE,
+                               (name + L"-unlock").c_str()));
   Handle mapping(OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
                                   (name + L"-state").c_str()));
   if (!stop || !ready || !mapping) return ERROR_ACCESS_DENIED;
@@ -1791,24 +1808,51 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
     MemoryBarrier();
     SetEvent(ready.get());
     if (!error) {
-      if (want_auto_unlock) {
-        wchar_t self_path[MAX_PATH] = {};
-        std::wstring svc_dir;
-        const DWORD len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
-        if (len > 0 && len < MAX_PATH) {
-          svc_dir.assign(self_path, len);
-          const size_t slash = svc_dir.find_last_of(L"\\/");
-          if (slash != std::wstring::npos) svc_dir.resize(slash);
-        }
-        if (!svc_dir.empty()) {
-          TryAutoUnlockPrivacySession(session, svc_dir, stop.get(),
-                                      host.process.get(), broker.get(), &host);
-        }
+      wchar_t self_path[MAX_PATH] = {};
+      std::wstring svc_dir;
+      const DWORD len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+      if (len > 0 && len < MAX_PATH) {
+        svc_dir.assign(self_path, len);
+        const size_t slash = svc_dir.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) svc_dir.resize(slash);
       }
-      HANDLE waits[] = {stop.get(), host.process.get(), broker.get()};
-      while (WaitForMultipleObjects(3, waits, FALSE, 500) == WAIT_TIMEOUT) {
-        if (host.Check() != ERROR_SUCCESS) break;
+      Handle local_abort(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+      std::atomic<bool> unlock_running{false};
+      std::thread unlock_bg;
+      auto start_async_unlock = [&]() {
+        if (svc_dir.empty() || !local_abort || unlock_running.load()) return;
+        if (unlock_bg.joinable()) unlock_bg.join();
+        unlock_running.store(true);
+        const HANDLE abort_h = local_abort.get();
+        const HANDLE host_h = host.process.get();
+        const HANDLE broker_h = broker.get();
+        unlock_bg = std::thread([session, svc_dir, abort_h, host_h, broker_h,
+                                 &unlock_running]() {
+          TryAutoUnlockPrivacySession(session, svc_dir, abort_h, host_h,
+                                      broker_h, nullptr);
+          unlock_running.store(false);
+        });
+      };
+      if (want_auto_unlock) start_async_unlock();
+
+      HANDLE waits[4] = {stop.get(), host.process.get(), broker.get(),
+                         unlock_evt.get()};
+      const DWORD wait_count = unlock_evt ? 4u : 3u;
+      for (;;) {
+        const DWORD w = WaitForMultipleObjects(wait_count, waits, FALSE, 500);
+        if (w == WAIT_TIMEOUT) {
+          if (host.Check() != ERROR_SUCCESS) break;
+          continue;
+        }
+        if (unlock_evt && w == WAIT_OBJECT_0 + 3) {
+          if (host.Check() != ERROR_SUCCESS) break;
+          start_async_unlock();
+          continue;
+        }
+        break;
       }
+      if (local_abort) SetEvent(local_abort.get());
+      if (unlock_bg.joinable()) unlock_bg.join();
       error = display.Restore(lock_session);
     } else {
       // Begin rolls back on failure. Recover also handles a retained snapshot
