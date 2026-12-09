@@ -98,6 +98,31 @@ abstract class BaoScreenHost {
   /// Writes plain UTF-8 text to the host system clipboard.
   Future<bool> writeClipboard(String text);
 
+  /// Informs the native host whether remote input control (and therefore
+  /// auto-unlock of a locked privacy session) is currently permitted.
+  Future<void> setRemoteControlAllowed(bool allowed) async {}
+
+  /// Queries Windows remote privacy & DPAPI auto-unlock configuration.
+  Future<Map<String, Object?>> getRemotePrivacyConfig() async =>
+      const <String, Object?>{'supported': false};
+
+  /// Updates Windows remote privacy registry flags.
+  Future<bool> setRemotePrivacyConfig({
+    bool? enabled,
+    bool? lockOnExit,
+    bool? autoUnlock,
+  }) async => false;
+
+  /// Seals the local Windows sign-in password/PIN via DPAPI through the
+  /// authenticated capture broker.
+  Future<({bool ok, String? error})> setRemotePrivacyUnlockCredential({
+    required String password,
+    bool skipVerify = false,
+  }) async => (ok: false, error: 'unsupported');
+
+  /// Removes the sealed DPAPI auto-unlock credential file.
+  Future<bool> clearRemotePrivacyUnlockCredential() async => false;
+
   /// Queries the status of the managed headless virtual display driver.
   /// Platforms without managed virtual display support return
   /// [VirtualDisplayStatus.unsupported].
@@ -492,6 +517,79 @@ class MethodChannelBaoScreenHost extends BaoScreenHost {
         'height': height,
       });
       return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> setRemoteControlAllowed(bool allowed) async {
+    try {
+      await _control.invokeMethod<bool>('setRemoteControlAllowed', {
+        'allowed': allowed,
+      });
+    } on MissingPluginException {
+      // Ignored on platforms without privacy auto-unlock.
+    }
+  }
+
+  @override
+  Future<Map<String, Object?>> getRemotePrivacyConfig() async {
+    try {
+      final res = await _control.invokeMapMethod<String, Object?>(
+        'getRemotePrivacyConfig',
+      );
+      return res ?? const <String, Object?>{'supported': false};
+    } on MissingPluginException {
+      return const <String, Object?>{'supported': false};
+    }
+  }
+
+  @override
+  Future<bool> setRemotePrivacyConfig({
+    bool? enabled,
+    bool? lockOnExit,
+    bool? autoUnlock,
+  }) async {
+    try {
+      final ok = await _control.invokeMethod<bool>('setRemotePrivacyConfig', {
+        'enabled': ?enabled,
+        'lockOnExit': ?lockOnExit,
+        'autoUnlock': ?autoUnlock,
+      });
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<({bool ok, String? error})> setRemotePrivacyUnlockCredential({
+    required String password,
+    bool skipVerify = false,
+  }) async {
+    try {
+      final res = await _control.invokeMapMethod<String, Object?>(
+        'setRemotePrivacyUnlockCredential',
+        {'password': password, 'skipVerify': skipVerify},
+      );
+      if (res == null) return (ok: false, error: 'null_response');
+      return (
+        ok: res['ok'] == true,
+        error: res['error'] as String?,
+      );
+    } on MissingPluginException {
+      return (ok: false, error: 'unsupported');
+    }
+  }
+
+  @override
+  Future<bool> clearRemotePrivacyUnlockCredential() async {
+    try {
+      final res = await _control.invokeMapMethod<String, Object?>(
+        'clearRemotePrivacyUnlockCredential',
+      );
+      return res?['ok'] == true;
     } on MissingPluginException {
       return false;
     }

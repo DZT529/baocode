@@ -20,6 +20,7 @@ struct PrivacyGuardState {
   uint32_t restore_error = ERROR_IO_PENDING;
   uint32_t enabled_vdd = 0;
   uint32_t lock_on_exit = 1;
+  uint32_t auto_unlock = 0;
   wchar_t device_name[32] = {};
   wchar_t diagnostics[128] = {};
 };

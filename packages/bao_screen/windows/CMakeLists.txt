@@ -31,6 +31,7 @@ list(APPEND PLUGIN_SOURCES
 
 add_executable(baocode-vdd-helper WIN32
   "vdd_helper.cpp"
+  "auto_unlock_credential.h"
   "secure_capture_broker.cpp"
   "secure_capture_broker.h"
   "secure_capture_protocol.h"
@@ -57,6 +58,7 @@ target_link_libraries(baocode-vdd-helper PRIVATE
 )
 
 add_executable(baocode-secure-capture-worker WIN32
+  "auto_unlock_credential.h"
   "secure_capture_worker.cpp"
   "privacy_display.cpp"
   "privacy_display.h"
@@ -78,6 +80,7 @@ target_compile_options(baocode-secure-capture-worker PRIVATE /utf-8)
 target_link_options(baocode-secure-capture-worker PRIVATE "/ENTRY:wmainCRTStartup")
 target_link_libraries(baocode-secure-capture-worker PRIVATE
   advapi32
+  crypt32
   d3d11
   d3dcompiler
   dxgi

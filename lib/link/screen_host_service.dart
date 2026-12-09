@@ -189,9 +189,53 @@ class ScreenHostService extends ChangeNotifier {
     if (prevAutoVdd && !_autoVirtualDisplay && _activeSession == null) {
       _scheduleVirtualDisplayDisable();
     }
+    if (prevControl != this.allowControl || prevView != _allowView) {
+      final host = _host;
+      if (host != null) {
+        unawaited(host.setRemoteControlAllowed(this.allowControl));
+      }
+    }
     if (changed) {
       _notify();
     }
+  }
+
+  Future<Map<String, Object?>> getRemotePrivacyConfig() async {
+    final host = _ensureHost();
+    if (host == null) return const <String, Object?>{'supported': false};
+    return host.getRemotePrivacyConfig();
+  }
+
+  Future<bool> setRemotePrivacyConfig({
+    bool? enabled,
+    bool? lockOnExit,
+    bool? autoUnlock,
+  }) async {
+    final host = _ensureHost();
+    if (host == null) return false;
+    return host.setRemotePrivacyConfig(
+      enabled: enabled,
+      lockOnExit: lockOnExit,
+      autoUnlock: autoUnlock,
+    );
+  }
+
+  Future<({bool ok, String? error})> setRemotePrivacyUnlockCredential({
+    required String password,
+    bool skipVerify = false,
+  }) async {
+    final host = _ensureHost();
+    if (host == null) return (ok: false, error: 'unsupported');
+    return host.setRemotePrivacyUnlockCredential(
+      password: password,
+      skipVerify: skipVerify,
+    );
+  }
+
+  Future<bool> clearRemotePrivacyUnlockCredential() async {
+    final host = _ensureHost();
+    if (host == null) return false;
+    return host.clearRemotePrivacyUnlockCredential();
   }
 
   void setAllowView(bool value) => configure(allowView: value);
@@ -788,6 +832,9 @@ class ScreenHostService extends ChangeNotifier {
     }
 
     final profile = rateController.currentProfile;
+    await host.setRemoteControlAllowed(
+      _allowView && _allowControl && perms.input,
+    );
     captureAttempted = true;
     final capture = await _enqueueCaptureMutation(
       () => host.startCapture(

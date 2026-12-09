@@ -97,6 +97,43 @@ int main() {
   Check(!guard.owned_vdd && guard.recovery.attempts == 0 &&
             !PrivacyRecoveryDue(guard, false, 50000),
         "successful recovery clears the budget and ownership");
+  {
+    std::vector<BYTE> sealed;
+    const wchar_t kSample[] = L"UnitTest-Sample-Secret-42!";
+    Check(SealAutoUnlockPayload(L"S-1-5-21-100-200-300-1001", L"TestUser", L".",
+                                kSample, wcslen(kSample), 0u, &sealed) ==
+              ERROR_SUCCESS,
+          "DPAPI seal succeeds in memory");
+    AutoUnlockRecordHeader hdr;
+    SecureWCharBuffer unsealed;
+    Check(UnsealAutoUnlockPayload(sealed.data(), sealed.size(),
+                                  L"S-1-5-21-100-200-300-1001", &hdr,
+                                  &unsealed) == ERROR_SUCCESS &&
+              wcscmp(unsealed.chars.data(), kSample) == 0,
+          "DPAPI unseal round-trips matching SID");
+    Check(UnsealAutoUnlockPayload(sealed.data(), sealed.size(),
+                                  L"S-1-5-21-100-200-300-9999", &hdr,
+                                  &unsealed) == ERROR_ACCESS_DENIED &&
+              unsealed.chars.empty(),
+          "DPAPI unseal rejects mismatched SID");
+    sealed.back() ^= 0x5Au;
+    Check(UnsealAutoUnlockPayload(sealed.data(), sealed.size(),
+                                  L"S-1-5-21-100-200-300-1001", &hdr,
+                                  &unsealed) != ERROR_SUCCESS,
+          "DPAPI unseal rejects tampered ciphertext");
+
+    SecureCaptureRequest req;
+    req.command = SecureCaptureCommand::kAutoUnlockStatus;
+    Check(ValidRequest(req), "auto-unlock status request valid");
+    req.command = SecureCaptureCommand::kAutoUnlockSet;
+    req.max_width = 0;
+    Check(!ValidRequest(req), "empty auto-unlock secret rejected");
+    req.max_width = 12;
+    req.max_height = 0;
+    Check(ValidRequest(req), "bounded auto-unlock secret accepted");
+    req.max_width = 300;
+    Check(!ValidRequest(req), "oversized auto-unlock secret rejected");
+  }
   std::cout << "privacy_recovery_test=pass\n";
   return 0;
 }

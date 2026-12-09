@@ -54,6 +54,19 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
   /// phones are connected, for their round trips.
   Timer? _ticker;
 
+  bool _privacySupported = false;
+  bool _privacyEnabled = false;
+  bool _privacyLockOnExit = true;
+  bool _privacyAutoUnlock = true;
+  bool _privacyHasCredential = false;
+  String _privacyAccount = '';
+  bool _privacyEditingPassword = false;
+  bool _privacySavingPassword = false;
+  bool _privacySkipVerify = false;
+  String? _privacyPasswordError;
+  final TextEditingController _privacyPasswordController =
+      TextEditingController();
+
   LinkHost get _host => widget.host;
 
   @override
@@ -67,6 +80,7 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
     }
     if (AppPlatform.isWindows) {
       unawaited(_host.screenHost.refreshVirtualDisplayStatus());
+      unawaited(_refreshPrivacyConfig());
     }
     _ticker = Timer.periodic(const Duration(seconds: 15), (_) {
       if (_host.offer != null || _host.phones.any(_connected)) setState(() {});
@@ -82,6 +96,7 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
     }
     if (state == AppLifecycleState.resumed && AppPlatform.isWindows) {
       unawaited(_host.screenHost.refreshVirtualDisplayStatus());
+      unawaited(_refreshPrivacyConfig());
     }
   }
 
@@ -91,6 +106,7 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
     _host.removeListener(_changed);
     _copiedTimer?.cancel();
     _ticker?.cancel();
+    _privacyPasswordController.dispose();
     super.dispose();
   }
 
@@ -656,7 +672,244 @@ class _MobileSettingsPageState extends State<MobileSettingsPage>
           kind: ScreenPermissionKind.input,
         ),
       ],
+      if (AppPlatform.isWindows) ..._windowsPrivacyRows(),
       if (AppPlatform.isWindows) ..._windowsVirtualDisplayRows(l10n),
+    ];
+  }
+
+  Future<void> _refreshPrivacyConfig() async {
+    final cfg = await _host.screenHost.getRemotePrivacyConfig();
+    if (!mounted) return;
+    setState(() {
+      _privacySupported = cfg['supported'] == true;
+      _privacyEnabled = cfg['enabled'] == true;
+      _privacyLockOnExit = cfg['lockOnExit'] != false;
+      _privacyAutoUnlock = cfg['autoUnlock'] != false;
+      _privacyHasCredential = cfg['hasCredential'] == true;
+      _privacyAccount = (cfg['account'] as String?) ?? '';
+    });
+  }
+
+  Future<void> _updatePrivacyToggle({
+    bool? enabled,
+    bool? lockOnExit,
+    bool? autoUnlock,
+  }) async {
+    setState(() {
+      if (enabled != null) _privacyEnabled = enabled;
+      if (lockOnExit != null) _privacyLockOnExit = lockOnExit;
+      if (autoUnlock != null) _privacyAutoUnlock = autoUnlock;
+    });
+    await _host.screenHost.setRemotePrivacyConfig(
+      enabled: enabled,
+      lockOnExit: lockOnExit,
+      autoUnlock: autoUnlock,
+    );
+    await _refreshPrivacyConfig();
+  }
+
+  Future<void> _savePrivacyPassword() async {
+    final secret = _privacyPasswordController.text;
+    if (secret.isEmpty || _privacySavingPassword) return;
+    setState(() {
+      _privacySavingPassword = true;
+      _privacyPasswordError = null;
+    });
+    final res = await _host.screenHost.setRemotePrivacyUnlockCredential(
+      password: secret,
+      skipVerify: _privacySkipVerify,
+    );
+    _privacyPasswordController.clear();
+    if (!mounted) return;
+    if (res.ok) {
+      setState(() {
+        _privacySavingPassword = false;
+        _privacyEditingPassword = false;
+        _privacyPasswordError = null;
+      });
+      await _refreshPrivacyConfig();
+    } else {
+      final zh = Localizations.localeOf(context).languageCode == 'zh';
+      final rawErr = res.error ?? 'failed';
+      final friendly = rawErr.contains('1326')
+          ? (zh
+                ? 'Windows 登录密码验证未通过（如使用的是 PIN 码，请勾选下方 PIN 选项后重试）'
+                : 'Windows password verification failed (check the PIN option below if using a Windows Hello PIN)')
+          : (zh ? '保存凭据失败：$rawErr' : 'Failed to save credential: $rawErr');
+      setState(() {
+        _privacySavingPassword = false;
+        _privacyPasswordError = friendly;
+      });
+    }
+  }
+
+  Future<void> _clearPrivacyPassword() async {
+    await _host.screenHost.clearRemotePrivacyUnlockCredential();
+    if (!mounted) return;
+    setState(() {
+      _privacyPasswordError = null;
+      _privacyEditingPassword = false;
+    });
+    await _refreshPrivacyConfig();
+  }
+
+  List<Widget> _windowsPrivacyRows() {
+    if (!_privacySupported) return const [];
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final allowView = _host.allowScreenView;
+    final allowControl = _host.allowScreenControl;
+    final credStatus = _privacyHasCredential
+        ? (zh
+              ? '已配置本机 DPAPI 加密锁屏凭据${_privacyAccount.isNotEmpty ? '（$_privacyAccount）' : ''}，密码仅保存在本机安全服务中。'
+              : 'Local DPAPI unlock credential configured${_privacyAccount.isNotEmpty ? ' ($_privacyAccount)' : ''}.')
+        : (zh
+              ? '尚未配置锁屏密码：点击右侧「设置锁屏密码」完成一次性本机加密配置，即可在隐私黑屏远控连入时免输密码自动解锁。'
+              : 'No unlock credential configured yet. Set your Windows password/PIN once to auto-unlock when connecting in privacy mode.');
+
+    return [
+      SettingsSwitchRow(
+        label: zh ? '远程隐私黑屏模式' : 'Remote Privacy Blackout Mode',
+        description: zh
+            ? '手机远控期间自动关闭电脑实体显示器并切至隐私虚拟屏，防止工位旁人看到工作内容。'
+            : 'Turn off physical monitors and stream from an isolated virtual display during mobile remote sessions.',
+        value: _privacyEnabled,
+        enabled: allowView,
+        onChanged: (v) => unawaited(_updatePrivacyToggle(enabled: v)),
+      ),
+      SettingsSwitchRow(
+        label: zh ? '断开隐私远控自动锁屏' : 'Auto-Lock on Privacy Disconnect',
+        description: zh
+            ? '结束隐私远控恢复实体显示器前先自动锁定 Windows，确保离开工位时断开后也不暴露桌面。'
+            : 'Lock Windows before waking physical monitors when a privacy remote session disconnects.',
+        value: _privacyLockOnExit,
+        enabled: allowView && _privacyEnabled,
+        onChanged: (v) => unawaited(_updatePrivacyToggle(lockOnExit: v)),
+      ),
+      SettingsSwitchRow(
+        label: zh ? '手机连入自动解锁锁屏' : 'Auto-Unlock Lock Screen on Connect',
+        description:
+            '${zh ? '当已配对手机以控制模式连入隐私黑屏会话且电脑处于锁屏时，自动解锁进入桌面（实体屏保持全黑）。' : 'Automatically unlock Windows onto the blacked-out virtual screen when a paired phone connects with control access.'}\n$credStatus',
+        value: _privacyAutoUnlock,
+        enabled: allowControl && _privacyEnabled,
+        onChanged: (v) => unawaited(_updatePrivacyToggle(autoUnlock: v)),
+      ),
+      SettingsRow(
+        label: zh ? '本机自动解锁凭据' : 'Local Auto-Unlock Credential',
+        description: _privacyPasswordError ??
+            (zh
+                ? (_privacyHasCredential
+                      ? '状态：已就绪${_privacyAccount.isNotEmpty ? ' · $_privacyAccount' : ''}'
+                      : '状态：未配置（需设置一次锁屏密码或 PIN）')
+                : (_privacyHasCredential
+                      ? 'Status: Ready${_privacyAccount.isNotEmpty ? ' · $_privacyAccount' : ''}'
+                      : 'Status: Not configured')),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IdeButton(
+              label: _privacyEditingPassword
+                  ? (zh ? '收起' : 'Cancel')
+                  : (_privacyHasCredential
+                        ? (zh ? '更新密码' : 'Update')
+                        : (zh ? '设置锁屏密码' : 'Set Password')),
+              icon: Codicons.lock,
+              secondary: _privacyHasCredential || _privacyEditingPassword,
+              onPressed: _privacySavingPassword
+                  ? null
+                  : () => setState(() {
+                      _privacyEditingPassword = !_privacyEditingPassword;
+                      _privacyPasswordError = null;
+                      _privacyPasswordController.clear();
+                    }),
+            ),
+            if (_privacyHasCredential) ...[
+              const SizedBox(width: 6),
+              IdeButton(
+                label: zh ? '清除' : 'Clear',
+                secondary: true,
+                onPressed: _privacySavingPassword
+                    ? null
+                    : () => unawaited(_clearPrivacyPassword()),
+              ),
+            ],
+          ],
+        ),
+        below: _privacyEditingPassword
+            ? [
+                const SizedBox(height: 6),
+                SizedBox(
+                  width: 340,
+                  child: TextField(
+                    controller: _privacyPasswordController,
+                    obscureText: true,
+                    autofocus: true,
+                    style: SettingsText.label,
+                    onSubmitted: (_) => unawaited(_savePrivacyPassword()),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: zh
+                          ? '输入当前 Windows 登录密码或 PIN'
+                          : 'Enter Windows sign-in password or PIN',
+                      hintStyle: SettingsText.description,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        borderSide: BorderSide(color: SettingsColors.stroke),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        borderSide: BorderSide(color: AppColors.added),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                GestureDetector(
+                  onTap: () => setState(
+                    () => _privacySkipVerify = !_privacySkipVerify,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _privacySkipVerify
+                            ? Codicons.check
+                            : Codicons.circleLargeOutline,
+                        size: 13,
+                        color: _privacySkipVerify
+                            ? AppColors.added
+                            : SettingsColors.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        zh
+                            ? '我使用的是 Windows Hello PIN 码（跳过传统密码接口预检）'
+                            : 'This is a Windows Hello PIN (skip password logon pre-check)',
+                        style: SettingsText.description,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SettingsButtons(
+                  children: [
+                    IdeButton(
+                      label: _privacySavingPassword
+                          ? (zh ? '校验加密中…' : 'Saving…')
+                          : (zh ? '本机校验并加密保存' : 'Verify & Save'),
+                      icon: Codicons.check,
+                      onPressed: _privacySavingPassword
+                          ? null
+                          : () => unawaited(_savePrivacyPassword()),
+                    ),
+                  ],
+                ),
+              ]
+            : const [],
+      ),
     ];
   }
 

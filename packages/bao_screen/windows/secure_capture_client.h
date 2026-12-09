@@ -19,9 +19,15 @@ namespace bao_screen {
 // Privacy is independent of capture restarts; stop it only at session teardown.
 // A failed start reply may follow activation, so its owner must still stop it.
 bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out,
-                        bool lock_on_exit = true);
+                        bool lock_on_exit = true, bool auto_unlock = false);
 bool StopRemotePrivacy(std::string* error_out = nullptr);
 bool InspectRemotePrivacy(std::wstring* status, std::string* error_out);
+bool GetRemoteAutoUnlockStatus(bool* configured, std::wstring* account_out,
+                               std::string* error_out = nullptr);
+bool SetRemoteAutoUnlockCredential(const wchar_t* secret, size_t secret_chars,
+                                   bool skip_verify,
+                                   std::string* error_out = nullptr);
+bool ClearRemoteAutoUnlockCredential(std::string* error_out = nullptr);
 
 class SecureCaptureClient {
  public:

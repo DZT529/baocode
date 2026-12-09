@@ -6,6 +6,7 @@
 #endif
 #include "secure_capture_broker.h"
 #include "secure_capture_protocol.h"
+#include "auto_unlock_credential.h"
 #include "privacy_guard_protocol.h"
 
 #include <aclapi.h>
@@ -122,6 +123,7 @@ struct PrivacyGuard {
   PrivacyRecoveryBudget recovery;
   bool owned_vdd = false;
   bool lock_on_exit = true;
+  bool auto_unlock = false;
   Handle owner;
   Handle host_image;
   Handle process;
@@ -621,7 +623,15 @@ bool ValidRequest(const SecureCaptureRequest& request) {
        request.command != SecureCaptureCommand::kStop &&
        request.command != SecureCaptureCommand::kPrivacyStart &&
        request.command != SecureCaptureCommand::kPrivacyStop &&
-       request.command != SecureCaptureCommand::kPrivacyInspect)) return false;
+       request.command != SecureCaptureCommand::kPrivacyInspect &&
+       request.command != SecureCaptureCommand::kAutoUnlockStatus &&
+       request.command != SecureCaptureCommand::kAutoUnlockSet &&
+       request.command != SecureCaptureCommand::kAutoUnlockClear)) return false;
+  if (request.command == SecureCaptureCommand::kAutoUnlockSet) {
+    return request.max_width >= 1 &&
+           request.max_width <= kMaxAutoUnlockSecretChars &&
+           request.max_height <= 1;
+  }
   if (request.command != SecureCaptureCommand::kStart) return true;
   if (request.max_width > kSecureCaptureMaxDimension ||
       request.max_height > kSecureCaptureMaxDimension ||
@@ -794,6 +804,8 @@ DWORD LaunchPrivacy(Caller* caller, PrivacyGuard* guard, bool recovery,
   initial.host_pid = recovery || inspect ? 0 : caller->pid;
   initial.enabled_vdd = owned_vdd ? 1u : 0u;
   initial.lock_on_exit = guard->lock_on_exit ? 1u : 0u;
+  initial.auto_unlock =
+      (!recovery && !inspect && guard->auto_unlock) ? 1u : 0u;
   std::memcpy(state, &initial, sizeof(initial));
   UnmapViewOfFile(state);
   const std::wstring command = L"\"" + executable + L"\" " +
@@ -1107,7 +1119,8 @@ bool RemoveSecureCaptureServiceFiles() {
     SetLastError(ERROR_BUSY);
     return false;
   }
-  for (const wchar_t* name : {kApprovalFile, kSecureCaptureWorkerFile,
+  for (const wchar_t* name : {kApprovalFile, kAutoUnlockFileName,
+                              kSecureCaptureWorkerFile,
                               kSecureCaptureHelperFile}) {
     if (!DeleteFileW((directory + L"\\" + name).c_str())) {
       const DWORD error = GetLastError();
@@ -1147,7 +1160,7 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
       PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
           PIPE_REJECT_REMOTE_CLIENTS,
-      1, sizeof(SecureCaptureReply), sizeof(SecureCaptureRequest), 0, &attributes));
+      1, sizeof(SecureCaptureReply), 1024, 0, &attributes));
   LocalFree(descriptor);
   if (!pipe) return;
   std::vector<Worker> workers;
@@ -1162,7 +1175,80 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
         reply.error_code = ERROR_INVALID_PARAMETER;
       if (!reply.error_code) {
         PruneWorkers(&workers);
-        if (request.command == SecureCaptureCommand::kPrivacyInspect) {
+        if (request.command == SecureCaptureCommand::kAutoUnlockStatus) {
+          const std::wstring dir = ServiceDirectory();
+          std::vector<BYTE> raw_file;
+          AutoUnlockRecordHeader hdr;
+          SecureWCharBuffer secret;
+          if (!dir.empty() &&
+              ReadAutoUnlockFileBytes(dir + L"\\" + kAutoUnlockFileName, &raw_file) == ERROR_SUCCESS &&
+              UnsealAutoUnlockPayload(raw_file.data(), raw_file.size(), caller.identity.sid, &hdr, &secret) == ERROR_SUCCESS) {
+            secret.Clear();
+            reply.worker_pid = 1u;
+            std::wstring acct = (hdr.domain[0] && wcscmp(hdr.domain, L".") != 0)
+                ? (std::wstring(hdr.domain) + L"\\" + hdr.username)
+                : (std::wstring(L".\\") + hdr.username);
+            if (acct.size() < std::size(reply.frame_pipe))
+              wcscpy_s(reply.frame_pipe, acct.c_str());
+          } else {
+            reply.worker_pid = 0u;
+          }
+        } else if (request.command == SecureCaptureCommand::kAutoUnlockClear) {
+          const std::wstring dir = ServiceDirectory();
+          if (dir.empty()) {
+            reply.error_code = ERROR_PATH_NOT_FOUND;
+          } else if (!DeleteFileW((dir + L"\\" + kAutoUnlockFileName).c_str())) {
+            const DWORD del_err = GetLastError();
+            if (del_err != ERROR_FILE_NOT_FOUND && del_err != ERROR_PATH_NOT_FOUND)
+              reply.error_code = del_err;
+          }
+        } else if (request.command == SecureCaptureCommand::kAutoUnlockSet) {
+          SecureWCharBuffer secret;
+          secret.chars.resize(static_cast<size_t>(request.max_width) + 1, L'\0');
+          const DWORD secret_bytes =
+              static_cast<DWORD>(request.max_width * sizeof(wchar_t));
+          if (!PipeIo(pipe.get(), stop_event, false, secret.chars.data(),
+                      secret_bytes, 2000)) {
+            reply.error_code = ERROR_INVALID_DATA;
+          } else {
+            std::wstring username, domain;
+            if (!QuerySessionAccountNames(caller.identity.session, &username, &domain)) {
+              reply.error_code = ERROR_NO_SUCH_LOGON_SESSION;
+            } else {
+              const uint32_t flags =
+                  request.max_height != 0 ? kAutoUnlockFlagSkipVerify : 0u;
+              if ((flags & kAutoUnlockFlagSkipVerify) == 0) {
+                reply.error_code = VerifyInteractiveCredential(
+                    username.c_str(), domain.c_str(), secret.chars.data());
+              }
+              std::vector<BYTE> sealed;
+              if (!reply.error_code) {
+                reply.error_code = SealAutoUnlockPayload(
+                    caller.identity.sid, username, domain, secret.chars.data(),
+                    request.max_width, flags, &sealed);
+              }
+              secret.Clear();
+              if (!reply.error_code) {
+                std::wstring dir;
+                Handle out_file;
+                if (!EnsureServiceDirectory(&dir) ||
+                    !CreateProtectedFile(dir + L"\\" + kAutoUnlockFileName, &out_file)) {
+                  reply.error_code = ErrorOr(ERROR_ACCESS_DENIED);
+                } else {
+                  DWORD written = 0;
+                  if (!WriteFile(out_file.get(), sealed.data(),
+                                 static_cast<DWORD>(sealed.size()), &written,
+                                 nullptr) ||
+                      written != sealed.size() ||
+                      !FlushFileBuffers(out_file.get())) {
+                    reply.error_code = ErrorOr(ERROR_WRITE_FAULT);
+                  }
+                }
+              }
+            }
+          }
+          secret.Clear();
+        } else if (request.command == SecureCaptureCommand::kPrivacyInspect) {
           PrivacyGuard inspection;
           reply.error_code = LaunchPrivacy(&caller, &inspection, false, false, true);
           if (!reply.error_code)
@@ -1177,7 +1263,8 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
                 WaitForSingleObject(privacy.process.get(), 0) != WAIT_TIMEOUT)
               reply.error_code = ERROR_BUSY;
           } else {
-            privacy.lock_on_exit = request.frame_rate != 0;
+            privacy.lock_on_exit = (request.frame_rate & kPrivacyFlagLockOnExit) != 0;
+            privacy.auto_unlock = (request.frame_rate & kPrivacyFlagAutoUnlock) != 0;
             reply.error_code = LaunchPrivacy(&caller, &privacy, false);
             if (reply.error_code)
               FinishPrivacy(&privacy, true, L"start-failed");

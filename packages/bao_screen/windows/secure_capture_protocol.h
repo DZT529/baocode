@@ -23,10 +23,13 @@ constexpr wchar_t kSecureInputPipeSuffix[] = L"-input";
 constexpr uint32_t kSecureInputMagic = 0x31495342;
 constexpr uint32_t kSecureInputMaxPayload = 65538;
 constexpr uint32_t kSecureInputLocalYielding = 0x01;
+constexpr uint32_t kPrivacyFlagLockOnExit = 0x01u;
+constexpr uint32_t kPrivacyFlagAutoUnlock = 0x02u;
 
 enum class SecureCaptureCommand : uint32_t {
   kStart = 1, kStop = 2, kPrivacyStart = 3, kPrivacyStop = 4,
-  kPrivacyInspect = 5
+  kPrivacyInspect = 5, kAutoUnlockStatus = 6, kAutoUnlockSet = 7,
+  kAutoUnlockClear = 8
 };
 
 struct SecureCaptureRequest {

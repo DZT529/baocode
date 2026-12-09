@@ -54,6 +54,44 @@ bool RemotePrivacyLockOnExit() {
   return true;
 }
 
+bool RemotePrivacyAutoUnlockEnabled() {
+  DWORD auto_unlock = 1;
+  DWORD size = sizeof(auto_unlock);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
+                   L"AutoUnlock", RRF_RT_REG_DWORD, nullptr, &auto_unlock,
+                   &size) == ERROR_SUCCESS) {
+    return auto_unlock != 0;
+  }
+  return true;
+}
+
+bool SetRemotePrivacyDwordValue(const wchar_t* name, DWORD value) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy", 0,
+                      nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS ||
+      !key) {
+    return false;
+  }
+  const LONG st = RegSetValueExW(key, name, 0, REG_DWORD,
+                                 reinterpret_cast<const BYTE*>(&value),
+                                 sizeof(value));
+  RegCloseKey(key);
+  return st == ERROR_SUCCESS;
+}
+
+std::string NarrowUtf8(const std::wstring& wide) {
+  if (wide.empty()) return {};
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
+                                        static_cast<int>(wide.size()), nullptr,
+                                        0, nullptr, nullptr);
+  if (bytes <= 0) return {};
+  std::string out(static_cast<size_t>(bytes), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                      out.data(), bytes, nullptr, nullptr);
+  return out;
+}
+
 void LogCaptureState(const std::string& message) {
   SYSTEMTIME now;
   GetLocalTime(&now);
@@ -657,8 +695,10 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
     // Only retain local ownership on start failure when privacy was already
     // active or the pipe reply was lost before an explicit broker rejection.
     std::string start_error;
+    const bool auto_unlock =
+        remote_control_allowed_.load() && RemotePrivacyAutoUnlockEnabled();
     if (!StartRemotePrivacy(&remote_privacy_device_name_, &start_error,
-                            RemotePrivacyLockOnExit())) {
+                            RemotePrivacyLockOnExit(), auto_unlock)) {
       if (error_out) *error_out = start_error;
       LogCaptureState("privacy_start_failed error=" + start_error);
       if (was_privacy_active ||
@@ -1531,6 +1571,154 @@ void BaoScreenPlugin::HandleMethodCall(
       to_dispose->Dispose();
     }
     result->Success();
+    return;
+  }
+
+  if (method == "setRemoteControlAllowed") {
+    bool allowed = true;
+    if (const auto* args =
+            std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+      allowed = GetBoolArg(*args, "allowed", true);
+    }
+    remote_control_allowed_.store(allowed);
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+
+  if (method == "getRemotePrivacyConfig") {
+    auto shared_result =
+        std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+            std::move(result));
+    auto dispatch = ui_dispatch_;
+    std::thread([shared_result, dispatch]() {
+      const bool enabled = RemotePrivacyEnabled();
+      const bool lock_on_exit = RemotePrivacyLockOnExit();
+      const bool auto_unlock = RemotePrivacyAutoUnlockEnabled();
+      bool has_credential = false;
+      std::wstring account;
+      GetRemoteAutoUnlockStatus(&has_credential, &account, nullptr);
+      const std::string account_utf8 = NarrowUtf8(account);
+      PostUiCallback(dispatch, [shared_result, enabled, lock_on_exit,
+                                auto_unlock, has_credential, account_utf8]() {
+        flutter::EncodableMap resp;
+        resp[flutter::EncodableValue("supported")] =
+            flutter::EncodableValue(true);
+        resp[flutter::EncodableValue("enabled")] =
+            flutter::EncodableValue(enabled);
+        resp[flutter::EncodableValue("lockOnExit")] =
+            flutter::EncodableValue(lock_on_exit);
+        resp[flutter::EncodableValue("autoUnlock")] =
+            flutter::EncodableValue(auto_unlock);
+        resp[flutter::EncodableValue("hasCredential")] =
+            flutter::EncodableValue(has_credential);
+        resp[flutter::EncodableValue("account")] =
+            flutter::EncodableValue(account_utf8);
+        shared_result->Success(flutter::EncodableValue(std::move(resp)));
+      });
+    }).detach();
+    return;
+  }
+
+  if (method == "setRemotePrivacyConfig") {
+    bool ok = true;
+    if (const auto* args =
+            std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+      if (HasKey(*args, "enabled")) {
+        ok = SetRemotePrivacyDwordValue(
+                 L"Enabled", GetBoolArg(*args, "enabled", false) ? 1u : 0u) &&
+             ok;
+      }
+      if (HasKey(*args, "lockOnExit")) {
+        ok = SetRemotePrivacyDwordValue(
+                 L"LockOnExit",
+                 GetBoolArg(*args, "lockOnExit", true) ? 1u : 0u) &&
+             ok;
+      }
+      if (HasKey(*args, "autoUnlock")) {
+        ok = SetRemotePrivacyDwordValue(
+                 L"AutoUnlock",
+                 GetBoolArg(*args, "autoUnlock", true) ? 1u : 0u) &&
+             ok;
+      }
+    }
+    result->Success(flutter::EncodableValue(ok));
+    return;
+  }
+
+  if (method == "setRemotePrivacyUnlockCredential") {
+    std::vector<wchar_t> wide_secret;
+    bool skip_verify = false;
+    if (const auto* args =
+            std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+      skip_verify = GetBoolArg(*args, "skipVerify", false);
+      auto it = args->find(flutter::EncodableValue("password"));
+      if (it != args->end()) {
+        if (const auto* s = std::get_if<std::string>(&it->second)) {
+          if (!s->empty()) {
+            const int wlen = MultiByteToWideChar(
+                CP_UTF8, 0, s->data(), static_cast<int>(s->size()), nullptr, 0);
+            if (wlen > 0 && wlen <= 256) {
+              wide_secret.resize(static_cast<size_t>(wlen));
+              MultiByteToWideChar(CP_UTF8, 0, s->data(),
+                                  static_cast<int>(s->size()),
+                                  wide_secret.data(), wlen);
+            }
+          }
+        }
+      }
+    }
+    if (wide_secret.empty()) {
+      flutter::EncodableMap resp;
+      resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+      resp[flutter::EncodableValue("error")] =
+          flutter::EncodableValue(std::string("invalid_password"));
+      result->Success(flutter::EncodableValue(std::move(resp)));
+      return;
+    }
+    auto shared_result =
+        std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+            std::move(result));
+    auto dispatch = ui_dispatch_;
+    auto secret_holder =
+        std::make_shared<std::vector<wchar_t>>(std::move(wide_secret));
+    std::thread([shared_result, dispatch, secret_holder, skip_verify]() {
+      std::string err;
+      const bool ok = SetRemoteAutoUnlockCredential(
+          secret_holder->data(), secret_holder->size(), skip_verify, &err);
+      if (!secret_holder->empty()) {
+        SecureZeroMemory(secret_holder->data(),
+                         secret_holder->size() * sizeof(wchar_t));
+        secret_holder->clear();
+      }
+      PostUiCallback(dispatch, [shared_result, ok, err]() {
+        flutter::EncodableMap resp;
+        resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+        if (!ok && !err.empty()) {
+          resp[flutter::EncodableValue("error")] = flutter::EncodableValue(err);
+        }
+        shared_result->Success(flutter::EncodableValue(std::move(resp)));
+      });
+    }).detach();
+    return;
+  }
+
+  if (method == "clearRemotePrivacyUnlockCredential") {
+    auto shared_result =
+        std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+            std::move(result));
+    auto dispatch = ui_dispatch_;
+    std::thread([shared_result, dispatch]() {
+      std::string err;
+      const bool ok = ClearRemoteAutoUnlockCredential(&err);
+      PostUiCallback(dispatch, [shared_result, ok, err]() {
+        flutter::EncodableMap resp;
+        resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+        if (!ok && !err.empty()) {
+          resp[flutter::EncodableValue("error")] = flutter::EncodableValue(err);
+        }
+        shared_result->Success(flutter::EncodableValue(std::move(resp)));
+      });
+    }).detach();
     return;
   }
 

@@ -13,6 +13,7 @@
 #include "dxgi_capture.h"
 #include "win_input.h"
 #include "privacy_display.h"
+#include "auto_unlock_credential.h"
 #include "privacy_guard_protocol.h"
 #include "secure_capture_broker.h"
 
@@ -1452,6 +1453,211 @@ DWORD InspectPrivacy(std::wstring* result) {
   return bao_screen::PrivacyDisplay::InspectStatus(result);
 }
 
+bool IsSessionCurrentlyLocked(DWORD session) {
+  if (!session || session == MAXDWORD) return false;
+  LPWSTR buffer = nullptr;
+  DWORD bytes = 0;
+  if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
+                                   WTSSessionInfoEx, &buffer, &bytes) ||
+      !buffer) {
+    if (buffer) WTSFreeMemory(buffer);
+    return false;
+  }
+  bool locked = false;
+  if (bytes >= sizeof(WTSINFOEXW)) {
+    const auto* info = reinterpret_cast<const WTSINFOEXW*>(buffer);
+    if (info->Level == 1) {
+      locked = (info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK);
+    }
+  }
+  WTSFreeMemory(buffer);
+  return locked;
+}
+
+bool QueryConsoleUserSidString(DWORD session, std::wstring* sid_out) {
+  if (!sid_out) return false;
+  sid_out->clear();
+  HANDLE raw_token = nullptr;
+  if (!WTSQueryUserToken(session, &raw_token)) return false;
+  Handle user_token(raw_token);
+  std::vector<BYTE> user_buf;
+  if (TokenBuffer(user_token.get(), TokenUser, &user_buf) != ERROR_SUCCESS ||
+      user_buf.size() < sizeof(TOKEN_USER)) {
+    return false;
+  }
+  const auto* tu = reinterpret_cast<const TOKEN_USER*>(user_buf.data());
+  LPWSTR sid_str = nullptr;
+  if (!ConvertSidToStringSidW(tu->User.Sid, &sid_str) || !sid_str) return false;
+  *sid_out = sid_str;
+  LocalFree(sid_str);
+  return !sid_out->empty();
+}
+
+void TryAutoUnlockPrivacySession(DWORD session,
+                                 const std::wstring& service_dir,
+                                 HANDLE stop_event,
+                                 HANDLE host_process,
+                                 HANDLE broker_process,
+                                 BoundHost* host) {
+  if (!IsSessionCurrentlyLocked(session)) return;
+  std::wstring expected_sid;
+  if (!QueryConsoleUserSidString(session, &expected_sid)) return;
+  std::vector<BYTE> file_bytes;
+  if (bao_screen::ReadAutoUnlockFileBytes(
+          service_dir + L"\\" + bao_screen::kAutoUnlockFileName,
+          &file_bytes) != ERROR_SUCCESS) {
+    return;
+  }
+  bao_screen::AutoUnlockRecordHeader header;
+  bao_screen::SecureWCharBuffer secret;
+  if (bao_screen::UnsealAutoUnlockPayload(
+          file_bytes.data(), file_bytes.size(), expected_sid, &header,
+          &secret) != ERROR_SUCCESS) {
+    return;
+  }
+  if ((header.flags & bao_screen::kAutoUnlockFlagSkipVerify) == 0) {
+    if (bao_screen::VerifyInteractiveCredential(
+            header.username, header.domain, secret.chars.data()) !=
+        ERROR_SUCCESS) {
+      secret.Clear();
+      return;
+    }
+  }
+
+  std::thread worker([&]() {
+    auto aborted = [&](DWORD wait_ms) -> bool {
+      HANDLE handles[] = {stop_event, host_process, broker_process};
+      if (WaitForMultipleObjects(3, handles, FALSE, wait_ms) != WAIT_TIMEOUT)
+        return true;
+      return host && host->Check() != ERROR_SUCCESS;
+    };
+    auto send_vk_tap = [](WORD vk) {
+      INPUT inputs[2] = {};
+      inputs[0].type = INPUT_KEYBOARD;
+      inputs[0].ki.wVk = vk;
+      inputs[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+      inputs[0].ki.dwExtraInfo =
+          static_cast<ULONG_PTR>(bao_screen::kBaoInjectExtraInfo);
+      inputs[1] = inputs[0];
+      inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+      SendInput(2, inputs, sizeof(INPUT));
+    };
+
+    Desktop attached;
+    auto bind_current_input_desktop = [&](std::wstring* out_name) -> bool {
+      HDESK raw = OpenInputDesktop(0, FALSE, kInputDesktopAccess);
+      if (!raw) return false;
+      std::wstring name;
+      if (ObjectName(raw, &name) != ERROR_SUCCESS ||
+          !SetThreadDesktop(raw)) {
+        CloseDesktop(raw);
+        return false;
+      }
+      attached.set(raw);
+      if (out_name) *out_name = std::move(name);
+      return true;
+    };
+
+    std::wstring desk;
+    if (InputDesktopName(&desk) != ERROR_SUCCESS) return;
+    if (_wcsicmp(desk.c_str(), L"Winlogon") != 0 &&
+        IsSessionCurrentlyLocked(session)) {
+      if (bind_current_input_desktop(&desk)) {
+        send_vk_tap(VK_SPACE);
+      }
+      const ULONGLONG curtain_deadline = GetTickCount64() + 3000;
+      bool sent_fallback = false;
+      while (GetTickCount64() < curtain_deadline) {
+        if (aborted(80)) return;
+        if (!IsSessionCurrentlyLocked(session)) return;
+        if (InputDesktopName(&desk) == ERROR_SUCCESS &&
+            _wcsicmp(desk.c_str(), L"Winlogon") == 0) {
+          break;
+        }
+        if (!sent_fallback && curtain_deadline - GetTickCount64() < 1800) {
+          sent_fallback = true;
+          if (bind_current_input_desktop(&desk)) send_vk_tap(VK_RETURN);
+        }
+      }
+    }
+
+    if (!IsSessionCurrentlyLocked(session)) return;
+    if (InputDesktopName(&desk) != ERROR_SUCCESS ||
+        _wcsicmp(desk.c_str(), L"Winlogon") != 0) {
+      return;
+    }
+    if (!bind_current_input_desktop(&desk) ||
+        _wcsicmp(desk.c_str(), L"Winlogon") != 0) {
+      return;
+    }
+    if (aborted(450)) return;
+    if (!IsSessionCurrentlyLocked(session) ||
+        InputDesktopName(&desk) != ERROR_SUCCESS ||
+        _wcsicmp(desk.c_str(), L"Winlogon") != 0) {
+      return;
+    }
+
+    // Clear any stray character captured during curtain dismissal.
+    {
+      INPUT clear_inputs[4] = {};
+      clear_inputs[0].type = INPUT_KEYBOARD;
+      clear_inputs[0].ki.wVk = VK_CONTROL;
+      clear_inputs[0].ki.dwExtraInfo =
+          static_cast<ULONG_PTR>(bao_screen::kBaoInjectExtraInfo);
+      clear_inputs[1].type = INPUT_KEYBOARD;
+      clear_inputs[1].ki.wVk = 'A';
+      clear_inputs[1].ki.dwExtraInfo =
+          static_cast<ULONG_PTR>(bao_screen::kBaoInjectExtraInfo);
+      clear_inputs[2] = clear_inputs[1];
+      clear_inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+      clear_inputs[3] = clear_inputs[0];
+      clear_inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+      SendInput(4, clear_inputs, sizeof(INPUT));
+      send_vk_tap(VK_BACK);
+    }
+    if (aborted(40)) return;
+    if (!IsSessionCurrentlyLocked(session) ||
+        InputDesktopName(&desk) != ERROR_SUCCESS ||
+        _wcsicmp(desk.c_str(), L"Winlogon") != 0) {
+      return;
+    }
+
+    std::vector<INPUT> chars;
+    for (size_t i = 0; i < secret.chars.size() && secret.chars[i] != L'\0'; ++i) {
+      INPUT down = {};
+      down.type = INPUT_KEYBOARD;
+      down.ki.wScan = static_cast<WORD>(secret.chars[i]);
+      down.ki.dwFlags = KEYEVENTF_UNICODE;
+      down.ki.dwExtraInfo =
+          static_cast<ULONG_PTR>(bao_screen::kBaoInjectExtraInfo);
+      INPUT up = down;
+      up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      chars.push_back(down);
+      chars.push_back(up);
+    }
+    secret.Clear();
+    if (!chars.empty()) {
+      SendInput(static_cast<UINT>(chars.size()), chars.data(), sizeof(INPUT));
+      SecureZeroMemory(chars.data(), chars.size() * sizeof(INPUT));
+    }
+
+    const DWORD post_type_wait =
+        (header.flags & bao_screen::kAutoUnlockFlagSkipVerify) ? 250u : 35u;
+    if (aborted(post_type_wait)) return;
+    if (IsSessionCurrentlyLocked(session) &&
+        InputDesktopName(&desk) == ERROR_SUCCESS &&
+        _wcsicmp(desk.c_str(), L"Winlogon") == 0) {
+      send_vk_tap(VK_RETURN);
+    }
+    const ULONGLONG unlock_deadline = GetTickCount64() + 3500;
+    while (GetTickCount64() < unlock_deadline && IsSessionCurrentlyLocked(session)) {
+      if (aborted(100)) return;
+    }
+  });
+  worker.join();
+  secret.Clear();
+}
+
 DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
   const bool recovery = argc > 1 &&
       std::wcscmp(argv[1], L"--privacy-recover") == 0;
@@ -1581,9 +1787,24 @@ DWORD RunPrivacyGuard(int argc, wchar_t* argv[]) {
     enabled = state->enabled_vdd != 0;
     if (!error) wcscpy_s(state->device_name, info.device_name.c_str());
     state->error = error;
+    const bool want_auto_unlock = !error && state->auto_unlock != 0;
     MemoryBarrier();
     SetEvent(ready.get());
     if (!error) {
+      if (want_auto_unlock) {
+        wchar_t self_path[MAX_PATH] = {};
+        std::wstring svc_dir;
+        const DWORD len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+          svc_dir.assign(self_path, len);
+          const size_t slash = svc_dir.find_last_of(L"\\/");
+          if (slash != std::wstring::npos) svc_dir.resize(slash);
+        }
+        if (!svc_dir.empty()) {
+          TryAutoUnlockPrivacySession(session, svc_dir, stop.get(),
+                                      host.process.get(), broker.get(), &host);
+        }
+      }
       HANDLE waits[] = {stop.get(), host.process.get(), broker.get()};
       while (WaitForMultipleObjects(3, waits, FALSE, 500) == WAIT_TIMEOUT) {
         if (host.Check() != ERROR_SUCCESS) break;

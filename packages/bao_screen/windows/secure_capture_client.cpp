@@ -201,10 +201,14 @@ DWORD ControlReplyTimeout(SecureCaptureCommand command) {
 }
 
 bool SendControl(const SecureCaptureRequest& request, SecureCaptureReply* reply,
-                 DWORD* broker_pid, std::string* error) {
+                 DWORD* broker_pid, std::string* error,
+                 const void* extra_payload = nullptr, DWORD extra_bytes = 0) {
   const bool wait_for_service =
       request.command == SecureCaptureCommand::kPrivacyStart ||
-      request.command == SecureCaptureCommand::kPrivacyInspect;
+      request.command == SecureCaptureCommand::kPrivacyInspect ||
+      request.command == SecureCaptureCommand::kAutoUnlockStatus ||
+      request.command == SecureCaptureCommand::kAutoUnlockSet ||
+      request.command == SecureCaptureCommand::kAutoUnlockClear;
   ScopedHandle pipe(OpenControlPipe(kSecureCaptureControlPipe,
       wait_for_service ? 15000 : 0, BrokerServiceCanBecomeReady, error));
   if (!pipe) return false;
@@ -216,8 +220,13 @@ bool SendControl(const SecureCaptureRequest& request, SecureCaptureReply* reply,
   }
   SecureCaptureRequest copy = request;
   const DWORD timeout = ControlReplyTimeout(request.command);
-  if (!ControlIo(pipe.get(), true, &copy, sizeof(copy), timeout, error) ||
-      !ControlIo(pipe.get(), false, reply, sizeof(*reply), timeout, error))
+  if (!ControlIo(pipe.get(), true, &copy, sizeof(copy), timeout, error))
+    return false;
+  if (extra_payload && extra_bytes &&
+      !ControlIo(pipe.get(), true, const_cast<void*>(extra_payload),
+                 extra_bytes, timeout, error))
+    return false;
+  if (!ControlIo(pipe.get(), false, reply, sizeof(*reply), timeout, error))
     return false;
   if (reply->magic != kSecureCaptureControlMagic ||
       reply->version != kSecureCaptureVersion) {
@@ -248,7 +257,7 @@ bool ValidFramePipe(const wchar_t (&name)[128]) {
 }  // namespace
 
 bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out,
-                        bool lock_on_exit) {
+                        bool lock_on_exit, bool auto_unlock) {
   if (error_out) error_out->clear();
   if (!device_name) {
     SetError(error_out, "privacy_parameters", ERROR_INVALID_PARAMETER);
@@ -257,7 +266,8 @@ bool StartRemotePrivacy(std::wstring* device_name, std::string* error_out,
   device_name->clear();
   SecureCaptureRequest request;
   request.command = SecureCaptureCommand::kPrivacyStart;
-  request.frame_rate = lock_on_exit ? 1u : 0u;
+  request.frame_rate = (lock_on_exit ? kPrivacyFlagLockOnExit : 0u) |
+                       (auto_unlock ? kPrivacyFlagAutoUnlock : 0u);
   SecureCaptureReply reply;
   DWORD broker_pid = 0;
   if (!SendControl(request, &reply, &broker_pid, error_out)) {
@@ -281,6 +291,53 @@ bool StopRemotePrivacy(std::string* error_out) {
   if (error_out) error_out->clear();
   SecureCaptureRequest request;
   request.command = SecureCaptureCommand::kPrivacyStop;
+  SecureCaptureReply reply;
+  DWORD broker_pid = 0;
+  return SendControl(request, &reply, &broker_pid, error_out);
+}
+
+bool GetRemoteAutoUnlockStatus(bool* configured, std::wstring* account_out,
+                               std::string* error_out) {
+  if (error_out) error_out->clear();
+  if (!configured) {
+    SetError(error_out, "auto_unlock_params", ERROR_INVALID_PARAMETER);
+    return false;
+  }
+  *configured = false;
+  if (account_out) account_out->clear();
+  SecureCaptureRequest request;
+  request.command = SecureCaptureCommand::kAutoUnlockStatus;
+  SecureCaptureReply reply;
+  DWORD broker_pid = 0;
+  if (!SendControl(request, &reply, &broker_pid, error_out)) return false;
+  *configured = reply.worker_pid != 0;
+  if (account_out && wmemchr(reply.frame_pipe, L'\0', std::size(reply.frame_pipe))) {
+    *account_out = reply.frame_pipe;
+  }
+  return true;
+}
+
+bool SetRemoteAutoUnlockCredential(const wchar_t* secret, size_t secret_chars,
+                                   bool skip_verify, std::string* error_out) {
+  if (error_out) error_out->clear();
+  if (!secret || secret_chars == 0 || secret_chars > 256) {
+    SetError(error_out, "auto_unlock_params", ERROR_INVALID_PARAMETER);
+    return false;
+  }
+  SecureCaptureRequest request;
+  request.command = SecureCaptureCommand::kAutoUnlockSet;
+  request.max_width = static_cast<uint32_t>(secret_chars);
+  request.max_height = skip_verify ? 1u : 0u;
+  SecureCaptureReply reply;
+  DWORD broker_pid = 0;
+  return SendControl(request, &reply, &broker_pid, error_out, secret,
+                     static_cast<DWORD>(secret_chars * sizeof(wchar_t)));
+}
+
+bool ClearRemoteAutoUnlockCredential(std::string* error_out) {
+  if (error_out) error_out->clear();
+  SecureCaptureRequest request;
+  request.command = SecureCaptureCommand::kAutoUnlockClear;
   SecureCaptureReply reply;
   DWORD broker_pid = 0;
   return SendControl(request, &reply, &broker_pid, error_out);
