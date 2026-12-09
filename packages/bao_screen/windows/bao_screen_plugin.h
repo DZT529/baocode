@@ -98,6 +98,7 @@ class BaoScreenPlugin : public flutter::Plugin {
                                                LPARAM lparam);
 
   HWND GetFlutterViewHwnd() const;
+  bool IsRemoteControlEffectiveAllowed() const;
 
   flutter::PluginRegistrarWindows* registrar_ = nullptr;
   flutter::BinaryMessenger* messenger_ = nullptr;
@@ -117,6 +118,7 @@ class BaoScreenPlugin : public flutter::Plugin {
   std::thread capture_thread_;
   std::atomic<bool> capture_running_{false};
   std::atomic<bool> remote_control_allowed_{false};
+  std::atomic<bool> remote_control_explicit_{false};
   std::atomic<uint64_t> capture_generation_{0};
   std::atomic<bool> force_idr_{false};
   std::atomic<int32_t> target_fps_{15};

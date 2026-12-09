@@ -13,6 +13,7 @@
 #include <cwchar>
 
 #include "capture_display_selection.h"
+#include "host_state_policy.h"
 #include "mf_h264_encoder.h"
 #include "secure_capture_client.h"
 
@@ -274,6 +275,13 @@ BaoScreenPlugin::~BaoScreenPlugin() {
   }
 
   DestroyMessageWindow();
+}
+
+bool BaoScreenPlugin::IsRemoteControlEffectiveAllowed() const {
+  if (remote_control_explicit_.load()) {
+    return remote_control_allowed_.load();
+  }
+  return ReadHostMobileControlAllowed();
 }
 
 HWND BaoScreenPlugin::GetFlutterViewHwnd() const {
@@ -697,7 +705,7 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
     // active or the pipe reply was lost before an explicit broker rejection.
     std::string start_error;
     const bool auto_unlock =
-        remote_control_allowed_.load() && RemotePrivacyAutoUnlockEnabled();
+        IsRemoteControlEffectiveAllowed() && RemotePrivacyAutoUnlockEnabled();
     if (!StartRemotePrivacy(&remote_privacy_device_name_, &start_error,
                             RemotePrivacyLockOnExit(), auto_unlock)) {
       if (error_out) *error_out = start_error;
@@ -972,6 +980,8 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
 
     force_idr_.store(true);
     bool emitted_first_idr = false;
+    int bootstrap_idrs = 3;
+    auto next_idr_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
 
     auto last_frame_tp = std::chrono::steady_clock::now() -
                          std::chrono::seconds(1);
@@ -1047,8 +1057,15 @@ void BaoScreenPlugin::CaptureLoop(CaptureConfig cfg,
         }
         force_idr_.store(true);
         emitted_first_idr = false;
+        bootstrap_idrs = 3;
+        next_idr_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
       }
 
+      if (emitted_first_idr && bootstrap_idrs > 0 && std::chrono::steady_clock::now() >= next_idr_tp) {
+        force_idr_.store(true);
+        --bootstrap_idrs;
+        next_idr_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+      }
       if (had_update) {
         consecutive_dxgi_failures = 0;
       } else {
@@ -1405,7 +1422,7 @@ void BaoScreenPlugin::HandleMethodCall(
     }
 
     const bool ok = input_injector_.Inject(
-        bytes->data(), bytes->size(), displays, IsLocalInputYielding());
+        bytes->data(), bytes->size(), displays, IsLocalInputYielding(), remote_privacy_active_);
     result->Success(flutter::EncodableValue(ok));
     return;
   }
@@ -1582,6 +1599,7 @@ void BaoScreenPlugin::HandleMethodCall(
       allowed = GetBoolArg(*args, "allowed", true);
     }
     remote_control_allowed_.store(allowed);
+    remote_control_explicit_.store(true);
     result->Success(flutter::EncodableValue(true));
     return;
   }

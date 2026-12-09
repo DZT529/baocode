@@ -1,3 +1,4 @@
+#include "host_state_policy.h"
 // Pure recovery scheduling checks. Including the broker keeps its policy private;
 // these tests do not start services, query/apply displays, or read recovery files.
 #include "../secure_capture_broker.cpp"
@@ -136,6 +137,28 @@ int main() {
     req.max_width = 8;
     req.max_height = 2;
     Check(!ValidRequest(req), "invalid skipVerify flag value rejected");
+
+    // Official app.so state/mobile.json fallback policy checks.
+    Check(ParseMobileJsonControlAllowed(
+              "{\"version\":2,\"enabled\":true,\"allowScreenView\":true,"
+              "\"allowScreenControl\":true}"),
+          "mobile.json allows control when enabled, view, and control are true");
+    Check(!ParseMobileJsonControlAllowed(
+              "{\"enabled\":true,\"allowScreenView\":true,"
+              "\"allowScreenControl\":false}"),
+          "mobile.json blocks auto-unlock in view-only mode");
+    Check(!ParseMobileJsonControlAllowed(
+              "{\"enabled\":false,\"allowScreenView\":true,"
+              "\"allowScreenControl\":true}"),
+          "mobile.json blocks auto-unlock when mobile link is disabled");
+    Check(!ParseMobileJsonControlAllowed(
+              "{\"enabled\":true,\"allowScreenView\":true,"
+              "\"allowScreenControl\":false,\"phones\":[{\"name\":"
+              "\"\\\"allowScreenControl\\\":true\",\"allowScreenControl\":true}]}"),
+          "mobile.json ignores nested or string-embedded allowScreenControl");
+    Check(!ParseMobileJsonControlAllowed("") &&
+              !ParseMobileJsonControlAllowed("{corrupt"),
+          "mobile.json fails closed on empty or malformed JSON");
 
     // Boundary & Unicode credential matrix: 1-char, CJK+symbols, max 256-char, 257-char reject.
     const std::wstring kSid = L"S-1-5-21-111-222-333-1001";
