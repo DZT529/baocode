@@ -38,6 +38,8 @@ constexpr wchar_t kMsgWindowClassName[] = L"BaoScreenMsgWindowClass";
 constexpr size_t kMaxPendingFrames = 4;
 
 bool RemotePrivacyEnabled() {
+  bool sv = false;
+  if (ReadStateDirToggle(L"privacy.json", &sv)) return sv;
   DWORD enabled = 0;
   DWORD size = sizeof(enabled);
   return RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
@@ -46,6 +48,8 @@ bool RemotePrivacyEnabled() {
 }
 
 bool RemotePrivacyLockOnExit() {
+  bool sv = true;
+  if (ReadStateDirToggle(L"lock.json", &sv)) return sv;
   DWORD lock_on_exit = 1;
   DWORD size = sizeof(lock_on_exit);
   if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
@@ -57,6 +61,8 @@ bool RemotePrivacyLockOnExit() {
 }
 
 bool RemotePrivacyAutoUnlockEnabled() {
+  bool sv = true;
+  if (ReadStateDirToggle(L"auto.json", &sv)) return sv;
   DWORD auto_unlock = 1;
   DWORD size = sizeof(auto_unlock);
   if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",

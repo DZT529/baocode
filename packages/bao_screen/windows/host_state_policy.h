@@ -161,6 +161,31 @@ inline bool ReadHostMobileControlAllowed() {
   return false;
 }
 
+inline bool ParseEnabledJsonFlag(const std::string& json, bool* out_val) {
+  if (!out_val) return false;
+  const size_t pos = json.find("\"enabled\"");
+  if (pos == std::string::npos) return false;
+  const size_t colon = detail::SkipJsonWhitespace(json, pos + 9);
+  if (colon >= json.size() || json[colon] != ':') return false;
+  const size_t v = detail::SkipJsonWhitespace(json, colon + 1);
+  if (json.compare(v, 4, "true") == 0) { *out_val = true; return true; }
+  if (json.compare(v, 5, "false") == 0) { *out_val = false; return true; }
+  return false;
+}
+
+inline bool ReadStateDirToggle(const wchar_t* file_name, bool* out_val) {
+  wchar_t dir[MAX_PATH] = {};
+  DWORD cb = sizeof(dir) - sizeof(wchar_t);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\BaoCode\\RemotePrivacy",
+                   L"StateDir", RRF_RT_REG_SZ, nullptr, dir, &cb) != ERROR_SUCCESS ||
+      dir[0] == L'\0') {
+    return false;
+  }
+  std::string content;
+  const std::wstring full = std::wstring(dir) + L"\\" + file_name;
+  return ReadFileUtf8Bounded(full, &content) && ParseEnabledJsonFlag(content, out_val);
+}
+
 }  // namespace bao_screen
 
 #endif  // BAO_SCREEN_WINDOWS_HOST_STATE_POLICY_H_

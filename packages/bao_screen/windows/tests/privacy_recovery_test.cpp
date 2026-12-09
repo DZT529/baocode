@@ -1,4 +1,5 @@
 #include "host_state_policy.h"
+#include "pe_abi_verifier.h"
 // Pure recovery scheduling checks. Including the broker keeps its policy private;
 // these tests do not start services, query/apply displays, or read recovery files.
 #include "../secure_capture_broker.cpp"
@@ -137,6 +138,62 @@ int main() {
     req.max_width = 8;
     req.max_height = 2;
     Check(!ValidRequest(req), "invalid skipVerify flag value rejected");
+
+    // Static PE64 import/export ABI compatibility verifier checks.
+    {
+      auto read_bin = [](const wchar_t* p, std::vector<BYTE>* out) {
+        HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz = {};
+        if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 64 * 1024 * 1024) {
+          CloseHandle(h); return false;
+        }
+        out->resize(static_cast<size_t>(sz.QuadPart));
+        DWORD got = 0;
+        const BOOL ok = ReadFile(h, out->data(), static_cast<DWORD>(out->size()), &got, nullptr);
+        CloseHandle(h);
+        return ok != FALSE && got == out->size();
+      };
+      std::vector<BYTE> eng_pe, plg_pe;
+      if (read_bin(L"D:\\AI\\BaoCode\\flutter_windows.dll", &eng_pe) &&
+          read_bin(L"D:\\AI\\BaoCode\\bao_screen_plugin.dll", &plg_pe)) {
+        Check(VerifyPluginPeCompatibility(eng_pe.data(), eng_pe.size(),
+                                          plg_pe.data(), plg_pe.size()),
+              "static PE verifier accepts real flutter_windows.dll + bao_screen_plugin.dll");
+        std::vector<BYTE> bad_import = plg_pe;
+        const char kNeedle[] = "FlutterDesktopPluginRegistrar";
+        bool mutated = false;
+        for (size_t i = 0; i + sizeof(kNeedle) < bad_import.size(); ++i) {
+          if (std::memcmp(bad_import.data() + i, kNeedle, sizeof(kNeedle) - 1) == 0) {
+            bad_import[i + 5] = 'X';
+            mutated = true;
+            break;
+          }
+        }
+        Check(mutated && !VerifyPluginPeCompatibility(
+                             eng_pe.data(), eng_pe.size(),
+                             bad_import.data(), bad_import.size()),
+              "static PE verifier rejects missing imported Flutter engine symbol");
+        std::vector<BYTE> bad_export = plg_pe;
+        const char kExp[] = "BaoScreenPluginCApiRegisterWithRegistrar";
+        bool exp_mut = false;
+        for (size_t i = 0; i + sizeof(kExp) < bad_export.size(); ++i) {
+          if (std::memcmp(bad_export.data() + i, kExp, sizeof(kExp) - 1) == 0) {
+            bad_export[i] = 'Z';
+            exp_mut = true;
+            break;
+          }
+        }
+        Check(exp_mut && !VerifyPluginPeCompatibility(
+                             eng_pe.data(), eng_pe.size(),
+                             bad_export.data(), bad_export.size()),
+              "static PE verifier rejects missing plugin C-API entry export");
+      }
+      const BYTE junk[32] = {1, 2, 3};
+      Check(!VerifyPluginPeCompatibility(junk, sizeof(junk), junk, sizeof(junk)),
+            "static PE verifier safely rejects non-PE buffers");
+    }
 
     // Official app.so state/mobile.json fallback policy checks.
     Check(ParseMobileJsonControlAllowed(
