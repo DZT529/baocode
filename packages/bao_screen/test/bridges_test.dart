@@ -488,5 +488,83 @@ void main() {
       await host.dispose();
       await viewer.dispose();
     });
+
+    test(
+      'invokes Windows remote privacy and auto-unlock credential methods and degrades cleanly when unsupported',
+      () async {
+        final calls = <MethodCall>[];
+        messenger.setMockMethodCallHandler(controlChannel, (call) async {
+          calls.add(call);
+          switch (call.method) {
+            case 'setRemoteControlAllowed':
+              return true;
+            case 'getRemotePrivacyConfig':
+              return <String, Object?>{
+                'supported': true,
+                'enabled': true,
+                'lockOnExit': true,
+                'autoUnlock': true,
+                'hasCredential': true,
+                'account': r'DESKTOP-TVDB3B9\PC',
+              };
+            case 'setRemotePrivacyConfig':
+              return true;
+            case 'setRemotePrivacyUnlockCredential':
+              final args = call.arguments as Map<Object?, Object?>;
+              if (args['password'] == 'wrong') {
+                return <String, Object?>{
+                  'ok': false,
+                  'error': 'capture_denied_1326',
+                };
+              }
+              return <String, Object?>{'ok': true};
+            case 'clearRemotePrivacyUnlockCredential':
+              return <String, Object?>{'ok': true};
+          }
+          return null;
+        });
+
+        final host = BaoScreenHost();
+        await host.setRemoteControlAllowed(true);
+        final cfg = await host.getRemotePrivacyConfig();
+        expect(cfg['supported'], isTrue);
+        expect(cfg['hasCredential'], isTrue);
+        expect(cfg['account'], r'DESKTOP-TVDB3B9\PC');
+
+        expect(
+          await host.setRemotePrivacyConfig(enabled: true, autoUnlock: false),
+          isTrue,
+        );
+        final setCfgArgs =
+            calls.lastWhere((c) => c.method == 'setRemotePrivacyConfig').arguments
+                as Map<Object?, Object?>;
+        expect(setCfgArgs, {'enabled': true, 'autoUnlock': false});
+        expect(setCfgArgs.containsKey('lockOnExit'), isFalse);
+
+        final bad = await host.setRemotePrivacyUnlockCredential(
+          password: 'wrong',
+        );
+        expect(bad.ok, isFalse);
+        expect(bad.error, 'capture_denied_1326');
+
+        final good = await host.setRemotePrivacyUnlockCredential(
+          password: 'valid-pin',
+          skipVerify: true,
+        );
+        expect(good.ok, isTrue);
+        expect(await host.clearRemotePrivacyUnlockCredential(), isTrue);
+
+        // Non-Windows MissingPluginException graceful fallback:
+        messenger.setMockMethodCallHandler(controlChannel, null);
+        expect((await host.getRemotePrivacyConfig())['supported'], isFalse);
+        expect(await host.setRemotePrivacyConfig(enabled: true), isFalse);
+        expect(
+          (await host.setRemotePrivacyUnlockCredential(password: 'x')).ok,
+          isFalse,
+        );
+        expect(await host.clearRemotePrivacyUnlockCredential(), isFalse);
+        await host.dispose();
+      },
+    );
   });
 }

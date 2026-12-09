@@ -808,6 +808,115 @@ void TestApplyPersistence() {
   fake_displays = false;
   std::cout << "PASS: restore persistence and temporary privacy apply flags\n";
 }
+
+void TestUserDualMonitorPrivacyJourneys() {
+  using namespace bao_screen;
+  fake_displays = fake_locking = fake_window_restore = true;
+  std::vector<HDESK> desktops;
+  g_open_desktops = &desktops;
+  const Snapshot dual_physical = SyntheticTopology();
+  Snapshot single_virtual = dual_physical;
+  single_virtual.paths.resize(1);
+  single_virtual.modes.resize(2);
+
+  std::vector<WindowPlacementRecord> saved_windows(1);
+  saved_windows[0].window = 0x1001;
+  PrivacyWindowRestoreSummary summary = {};
+
+  auto* saved_lock_requester = g_request_session_lock;
+  // Simulate Windows 11 24H2 LockWorkStation(): flips WTS to LOCK (0) while
+  // rendering LockApp.exe curtain on WinSta0\Default (not Winlogon yet).
+  g_request_session_lock = [](DWORD) -> DWORD {
+    ++lock_calls;
+    fake_locked = true;
+    fake_secure_desktop = false;
+    return ERROR_SUCCESS;
+  };
+
+  // Journey A: Away-from-desk privacy disconnect (LockOnExit=1).
+  // Physical dual monitors must restore behind LockApp curtain with ONLY ONE lock.
+  queried_topology = single_virtual;
+  persisted_topology = single_virtual;
+  query_error = database_query_error = set_error = ERROR_SUCCESS;
+  set_flags.clear();
+  fake_locked = false;
+  fake_secure_desktop = false;
+  fake_bind_ok = true;
+  lock_calls = 0; bind_calls = 0; window_calls = 0;
+  window_results = {ERROR_SUCCESS};
+  last_window_session_locked = false;
+
+  // Auto-update queried_topology when Apply succeeds via set_error=0:
+  // In fake_displays mode, Apply validates & sets flags; simulate post-apply query matching.
+  Snapshot expected_copy = dual_physical;
+  queried_topology = dual_physical;
+  persisted_topology = single_virtual;  // persisted differs -> forces full lock + apply + save!
+  bool secure_bound = false;
+  bool already_restored = true;
+  Check(RestoreTopologyIfNeeded(&expected_copy, true, &secure_bound, &already_restored) ==
+            ERROR_SUCCESS &&
+        lock_calls == 1 && secure_bound && !already_restored &&
+        !set_flags.empty() && (set_flags.back() & SDC_SAVE_TO_DATABASE),
+        "Journey A: LockOnExit=1 locks onto Windows 11 Default curtain once and persists dual monitors");
+  const bool lock_for_win_a = true && (!already_restored || fake_locked);
+  Check(RestoreWindowsOnDesktop(saved_windows, lock_for_win_a, &summary,
+                                secure_bound, false) == ERROR_SUCCESS &&
+        lock_calls == 1 && window_calls == 1 && last_window_session_locked,
+        "Journey A: maximized windows restore in single pass behind LockApp without double-locking");
+
+  // Journey B: Frequent remote exit at desk (LockOnExit=0).
+  // Must restore dual monitors and maximized windows with ZERO lock calls.
+  queried_topology = dual_physical;
+  persisted_topology = single_virtual;
+  set_flags.clear();
+  fake_locked = false;
+  fake_secure_desktop = false;
+  lock_calls = 0; bind_calls = 0; window_calls = 0;
+  window_results = {ERROR_SUCCESS};
+  last_window_session_locked = false;
+  secure_bound = false;
+  already_restored = false;
+  expected_copy = dual_physical;
+  Check(RestoreTopologyIfNeeded(&expected_copy, false, &secure_bound, &already_restored) ==
+            ERROR_SUCCESS &&
+        lock_calls == 0 && !secure_bound && !already_restored,
+        "Journey B: LockOnExit=0 restores dual monitors without locking workstation");
+  Check(RestoreWindowsOnDesktop(saved_windows, false, &summary,
+                                secure_bound, true) == ERROR_SUCCESS &&
+        lock_calls == 0 && window_calls == 1 && last_window_session_locked,
+        "Journey B: LockOnExit=0 restores maximized windows without locking");
+
+  // Journey C: User exits BaoCode while physical dual monitors are already active & unlocked.
+  // Must NEVER surprise-lock the unlocked desktop!
+  queried_topology = dual_physical;
+  persisted_topology = dual_physical;
+  set_flags.clear();
+  fake_locked = false;
+  fake_secure_desktop = false;
+  lock_calls = 0; bind_calls = 0; window_calls = 0;
+  window_results = {ERROR_SUCCESS};
+  secure_bound = false;
+  already_restored = false;
+  expected_copy = dual_physical;
+  Check(RestoreTopologyIfNeeded(&expected_copy, true, &secure_bound, &already_restored) ==
+            ERROR_SUCCESS &&
+        already_restored && lock_calls == 0 && set_flags.empty(),
+        "Journey C: already-restored dual monitors skip redundant apply and lock");
+  const bool lock_for_win_c = true && (!already_restored || fake_locked);
+  Check(!lock_for_win_c &&
+        RestoreWindowsOnDesktop(saved_windows, lock_for_win_c, &summary,
+                                secure_bound, false) == ERROR_SUCCESS &&
+        lock_calls == 0,
+        "Journey C: exiting BaoCode on an unlocked restored desktop never triggers LockWorkStation");
+
+  g_request_session_lock = saved_lock_requester;
+  for (HDESK desktop : desktops) Check(TestCloseDesktop(desktop), "close journey desktop");
+  g_open_desktops = nullptr;
+  fake_displays = fake_locking = fake_window_restore = false;
+  fake_locked = true;
+  fake_secure_desktop = true;
+  std::cout << "PASS: user dual-monitor privacy journeys (LockApp single-lock, unlocked exit, zero-surprise-lock)\n";
+}
 }  // namespace
 
 namespace bao_screen {
@@ -840,5 +949,6 @@ int wmain(int argc, wchar_t** argv) {
   TestAlreadyRestoredTopology();
   TestSecureWindowRestoreRetry();
   TestRecoveryFileLifetime();
+  TestUserDualMonitorPrivacyJourneys();
   return 0;
 }

@@ -133,6 +133,41 @@ int main() {
     Check(ValidRequest(req), "bounded auto-unlock secret accepted");
     req.max_width = 300;
     Check(!ValidRequest(req), "oversized auto-unlock secret rejected");
+    req.max_width = 8;
+    req.max_height = 2;
+    Check(!ValidRequest(req), "invalid skipVerify flag value rejected");
+
+    // Boundary & Unicode credential matrix: 1-char, CJK+symbols, max 256-char, 257-char reject.
+    const std::wstring kSid = L"S-1-5-21-111-222-333-1001";
+    const std::wstring kShort = L"7";
+    const std::wstring kUnicode = L"BaoCode_隐私防窥#2026!αβγ";
+    const std::wstring kMax256(256, L'Z');
+    const std::wstring kTooLong257(257, L'X');
+    for (const auto& candidate : {kShort, kUnicode, kMax256}) {
+      std::vector<BYTE> blob;
+      Check(SealAutoUnlockPayload(kSid, L"PC", L"DESKTOP-TVDB3B9",
+                                  candidate.c_str(), candidate.size(),
+                                  kAutoUnlockFlagSkipVerify, &blob) == ERROR_SUCCESS,
+            "DPAPI seal accepts valid boundary/Unicode secret");
+      AutoUnlockRecordHeader out_hdr;
+      SecureWCharBuffer out_sec;
+      Check(UnsealAutoUnlockPayload(blob.data(), blob.size(), kSid, &out_hdr,
+                                    &out_sec) == ERROR_SUCCESS &&
+                (out_hdr.flags & kAutoUnlockFlagSkipVerify) != 0 &&
+                std::wstring(out_hdr.domain) == L"DESKTOP-TVDB3B9" &&
+                std::wstring(out_sec.chars.data()) == candidate,
+            "DPAPI unseal preserves exact Unicode secret, flags, and domain");
+    }
+    {
+      std::vector<BYTE> bad_blob;
+      Check(SealAutoUnlockPayload(kSid, L"PC", L".", L"", 0, 0, &bad_blob) ==
+                ERROR_INVALID_PARAMETER,
+            "0-length secret rejected");
+      Check(SealAutoUnlockPayload(kSid, L"PC", L".", kTooLong257.c_str(),
+                                  kTooLong257.size(), 0, &bad_blob) ==
+                ERROR_INVALID_PARAMETER,
+            "257-char secret rejected");
+    }
 
     wchar_t tmp_dir[MAX_PATH] = {};
     const DWORD tlen = GetTempPathW(MAX_PATH, tmp_dir);

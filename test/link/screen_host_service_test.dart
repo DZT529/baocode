@@ -78,6 +78,12 @@ class _FakeBaoScreenHost extends BaoScreenHost {
     ScreenDisplayMode(width: 1366, height: 768, refreshHz: 60),
   ];
   final List<({int displayId, int width, int height})> setResolutionCalls = [];
+  final List<String> controlGateTimeline = [];
+
+  @override
+  Future<void> setRemoteControlAllowed(bool allowed) async {
+    controlGateTimeline.add("allow:$allowed");
+  }
   bool setResolutionResult = true;
   bool Function(int displayId, int width, int height, int callIndex)?
   setResolutionCallback;
@@ -222,6 +228,7 @@ class _FakeBaoScreenHost extends BaoScreenHost {
     required int bitrateKbps,
   }) async {
     captureEvents.add('start');
+    controlGateTimeline.add("startCapture:$displayId");
     startCalls.add({
       'displayId': displayId,
       'maxWidth': maxWidth,
@@ -2705,7 +2712,167 @@ void main() {
       final status = received.whereType<StatusJsonPacket>().single.status;
       expect(status.activeDisplay, 1);
       expect(status.displays, hasLength(2));
-      expect(service.activeBanner.value?.displayName, 'Studio Display');
+      expect(service.activeBanner.value?.displayName, "Studio Display");
+    },
+  );
+
+  test(
+    "enforces setRemoteControlAllowed gate before capture across control, view-only, and missing input permission",
+    () async {
+      final host = _FakeBaoScreenHost();
+      final service = ScreenHostService(host: host)
+        ..configure(allowView: true, allowControl: true);
+      addTearDown(() async {
+        service.dispose();
+        await host.dispose();
+      });
+      final (client, server, _, _) = await _peerPair();
+      addTearDown(() async {
+        await client.close();
+        await server.close();
+      });
+      server.onChannel = (method, params, channel) =>
+          service.handleChannel(server, "Android", params, channel);
+
+      host.controlGateTimeline.clear();
+      final ch1 = await client.openChannel(LinkMethods.screenStream, {
+        "mode": "control",
+      });
+      final s1 = ch1.incoming.listen((_) {}, onError: (Object _) {});
+      expect(
+        host.controlGateTimeline,
+        containsAllInOrder(["allow:true", "startCapture:1"]),
+      );
+      await s1.cancel();
+      await ch1.close();
+      await pumpEventQueue();
+
+      host.controlGateTimeline.clear();
+      service.setAllowControl(false);
+      await pumpEventQueue();
+      expect(host.controlGateTimeline, contains("allow:false"));
+
+      host.controlGateTimeline.clear();
+      final ch2 = await client.openChannel(LinkMethods.screenStream, {
+        "mode": "control",
+      });
+      final s2 = ch2.incoming.listen((_) {}, onError: (Object _) {});
+      expect(
+        host.controlGateTimeline,
+        containsAllInOrder(["allow:false", "startCapture:1"]),
+      );
+      await s2.cancel();
+      await ch2.close();
+      await pumpEventQueue();
+
+      service.setAllowControl(true);
+      host.permissions = const ScreenPermissions(
+        screen: true,
+        input: false,
+        platform: "windows",
+      );
+      host.controlGateTimeline.clear();
+      final ch3 = await client.openChannel(LinkMethods.screenStream, {
+        "mode": "control",
+      });
+      final s3 = ch3.incoming.listen((_) {}, onError: (Object _) {});
+      expect(
+        host.controlGateTimeline,
+        containsAllInOrder(["allow:false", "startCapture:1"]),
+      );
+      await s3.cancel();
+      await ch3.close();
+    },
+  );
+
+  test(
+    "survives 6 rapid mobile connect-switch-disconnect cycles with stale 3rd display IDs and dual landscape-portrait monitors",
+    () async {
+      final host = _FakeBaoScreenHost()
+        ..displays = const [
+          ScreenDisplay(
+            id: 1,
+            name: "VG27AQL5A",
+            width: 2560,
+            height: 1440,
+            primary: true,
+            active: true,
+            stableId: "MONITOR_AUS2719",
+          ),
+          ScreenDisplay(
+            id: 2,
+            name: "S24e-20",
+            width: 1080,
+            height: 1920,
+            x: -1080,
+            y: 208,
+            stableId: "MONITOR_LEN62AE",
+          ),
+        ];
+      final service = ScreenHostService(host: host)
+        ..configure(allowView: true, allowControl: true);
+      addTearDown(() async {
+        service.dispose();
+        await host.dispose();
+      });
+      final (client, server, _, _) = await _peerPair();
+      addTearDown(() async {
+        await client.close();
+        await server.close();
+      });
+      server.onChannel = (method, params, channel) =>
+          service.handleChannel(server, "Android", params, channel);
+
+      final requestedIds = <Object?>[3, "3", 0, 2, 99, null];
+      for (var cycle = 0; cycle < requestedIds.length; cycle++) {
+        final req = requestedIds[cycle];
+        final ch = await client.openChannel(LinkMethods.screenStream, {
+          "mode": cycle.isEven ? "control" : "preview",
+          "displayId": ?req,
+        });
+        final statuses = <ScreenHostStatus>[];
+        final firstStatus = Completer<void>();
+        final sub = ch.incoming.listen((bytes) {
+          final pkt = ScreenProtocol.decode(bytes);
+          if (pkt is StatusJsonPacket) {
+            statuses.add(pkt.status);
+            if (!firstStatus.isCompleted) firstStatus.complete();
+          }
+        }, onError: (Object _) {});
+        await firstStatus.future;
+        final expectedInitialId = req == 2 ? 2 : 1;
+        expect(statuses.first.activeDisplay, expectedInitialId);
+        expect(statuses.first.displays, hasLength(2));
+
+        if (cycle == 0) {
+          await ch.sendRaw(
+            ScreenProtocol.encode(
+              const StreamConfigPacket(config: ScreenStreamConfig(displayId: 2)),
+            ),
+          );
+          await pumpEventQueue();
+          expect(statuses.last.activeDisplay, 2);
+          expect(service.activeBanner.value?.displayName, "S24e-20");
+
+          final beforeStaleCount = statuses.length;
+          await ch.sendRaw(
+            ScreenProtocol.encode(
+              const StreamConfigPacket(config: ScreenStreamConfig(displayId: 3)),
+            ),
+          );
+          await pumpEventQueue();
+          expect(statuses.length, greaterThan(beforeStaleCount));
+          expect(statuses.last.activeDisplay, 2);
+          expect(statuses.last.displays, hasLength(2));
+        }
+
+        await sub.cancel();
+        await ch.close();
+        await pumpEventQueue();
+      }
+
+      expect(service.isActive, isFalse);
+      expect(service.activeBanner.value, isNull);
     },
   );
 }

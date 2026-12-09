@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bao_link/bao_link.dart';
 import 'package:bao_screen/bao_screen.dart';
 import 'package:baocode/ide/ide_hover.dart';
+import 'package:baocode/l10n/app_localizations.dart';
 import 'package:baocode/link/link_host.dart';
 import 'package:baocode/link/phone_downloads.dart';
 import 'package:baocode/link/qr_view.dart';
@@ -26,6 +27,63 @@ class _TestBaoScreenHost extends BaoScreenHost {
 
   ScreenPermissions permissions;
   final List<ScreenPermissionKind> openedSettings = [];
+  bool privacySupported = false;
+  bool privacyEnabled = false;
+  bool privacyLockOnExit = true;
+  bool privacyAutoUnlock = true;
+  bool privacyHasCredential = false;
+  String privacyAccount = "";
+  Completer<Map<String, Object?>>? nextPrivacyConfigOverride;
+  final List<({String password, bool skipVerify})> savedCredentials = [];
+
+  @override
+  Future<Map<String, Object?>> getRemotePrivacyConfig() async {
+    if (nextPrivacyConfigOverride case final pending?) {
+      nextPrivacyConfigOverride = null;
+      return pending.future;
+    }
+    return <String, Object?>{
+      "supported": privacySupported,
+      "enabled": privacyEnabled,
+      "lockOnExit": privacyLockOnExit,
+      "autoUnlock": privacyAutoUnlock,
+      "hasCredential": privacyHasCredential,
+      "account": privacyAccount,
+    };
+  }
+
+  @override
+  Future<bool> setRemotePrivacyConfig({
+    bool? enabled,
+    bool? lockOnExit,
+    bool? autoUnlock,
+  }) async {
+    if (enabled != null) privacyEnabled = enabled;
+    if (lockOnExit != null) privacyLockOnExit = lockOnExit;
+    if (autoUnlock != null) privacyAutoUnlock = autoUnlock;
+    return true;
+  }
+
+  @override
+  Future<({bool ok, String? error})> setRemotePrivacyUnlockCredential({
+    required String password,
+    bool skipVerify = false,
+  }) async {
+    savedCredentials.add((password: password, skipVerify: skipVerify));
+    if (password == "bad-pass") {
+      return (ok: false, error: "capture_denied_1326");
+    }
+    privacyHasCredential = true;
+    privacyAccount = "DESKTOP-TVDB3B9\\PC";
+    return (ok: true, error: null);
+  }
+
+  @override
+  Future<bool> clearRemotePrivacyUnlockCredential() async {
+    privacyHasCredential = false;
+    privacyAccount = "";
+    return true;
+  }
 
   @override
   Stream<EncodedVideoFrame> get frames => const Stream.empty();
@@ -607,5 +665,114 @@ void main() {
       expect(find.text('Granted'), findsNWidgets(2));
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    "Windows privacy blackout, auto-lock, and DPAPI auto-unlock full user journey",
+    (tester) async {
+      tester.view.physicalSize = const Size(960, 2200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final fakeScreen = _TestBaoScreenHost(
+        permissions: const ScreenPermissions(
+          screen: true,
+          input: true,
+          platform: "windows",
+        ),
+      )..privacySupported = true;
+      final screenService = ScreenHostService(host: fakeScreen);
+      final host = LinkHost(
+        workspace: Workspace.mock(),
+        platform: FakeLinkPlatform(),
+        screenHost: screenService,
+      );
+      addTearDown(() {
+        host.dispose();
+        screenService.dispose();
+      });
+      await host.load();
+      host.setAllowScreenView(true);
+      host.setAllowScreenControl(true);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale("zh"),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(body: MobileSettingsPage(host: host)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text("远程隐私黑屏模式"), findsOneWidget);
+      expect(find.text("断开隐私远控自动锁屏"), findsOneWidget);
+      expect(find.text("手机连入自动解锁锁屏"), findsOneWidget);
+      expect(find.text("设置锁屏密码"), findsOneWidget);
+
+      final slowRefresh = Completer<Map<String, Object?>>();
+      fakeScreen.nextPrivacyConfigOverride = slowRefresh;
+      await tester.tap(find.text("远程隐私黑屏模式"));
+      await tester.pump();
+      expect(fakeScreen.privacyEnabled, isTrue);
+
+      await tester.tap(find.text("远程隐私黑屏模式"));
+      await tester.pump();
+      expect(fakeScreen.privacyEnabled, isFalse);
+      await tester.tap(find.text("远程隐私黑屏模式"));
+      await tester.pumpAndSettle();
+      expect(fakeScreen.privacyEnabled, isTrue);
+      slowRefresh.complete(<String, Object?>{
+        "supported": true,
+        "enabled": false,
+        "lockOnExit": true,
+        "autoUnlock": true,
+        "hasCredential": false,
+        "account": "",
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.text("断开隐私远控自动锁屏"));
+      await tester.pumpAndSettle();
+      expect(fakeScreen.privacyLockOnExit, isFalse);
+      await tester.tap(find.text("断开隐私远控自动锁屏"));
+      await tester.pumpAndSettle();
+      expect(fakeScreen.privacyLockOnExit, isTrue);
+
+      await tester.tap(find.text("设置锁屏密码"));
+      await tester.pumpAndSettle();
+      final passwordField = find.byWidgetPredicate(
+        (w) => w is TextField && w.obscureText,
+      );
+      expect(passwordField, findsOneWidget);
+
+      await tester.enterText(passwordField, "bad-pass");
+      await tester.tap(find.text("本机校验并加密保存"));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining("Windows 登录密码验证未通过"),
+        findsOneWidget,
+      );
+      expect(tester.widget<TextField>(passwordField).controller?.text, isEmpty);
+
+      await tester.tap(find.textContaining("Windows Hello PIN"));
+      await tester.pump();
+      await tester.enterText(passwordField, "246810");
+      await tester.tap(find.text("本机校验并加密保存"));
+      await tester.pumpAndSettle();
+
+      expect(fakeScreen.savedCredentials.last, (
+        password: "246810",
+        skipVerify: true,
+      ));
+      expect(find.textContaining("状态：已就绪 · DESKTOP-TVDB3B9\\PC"), findsOneWidget);
+      expect(find.text("更新密码"), findsOneWidget);
+      expect(find.text("清除"), findsOneWidget);
+
+      await tester.tap(find.text("清除"));
+      await tester.pumpAndSettle();
+      expect(fakeScreen.privacyHasCredential, isFalse);
+      expect(find.textContaining("状态：未配置"), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
   );
 }
