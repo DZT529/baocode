@@ -32,6 +32,10 @@ constexpr UINT32 kMaxModes = 1024;
 constexpr DWORD kMaxFileBytes = 1024 * 1024;
 constexpr uint32_t kSnapshotOwnsVdd = 1u;
 constexpr wchar_t kStateFile[] = L"privacy-display-state.bin";
+// A display node that was just enabled takes time to appear in the display
+// topology; wait a bounded time for it instead of failing immediately.
+constexpr ULONGLONG kMttTargetWaitMs = 6000;
+constexpr DWORD kMttTargetPollMs = 100;
 std::mutex g_operation_mutex;
 thread_local std::vector<HDESK>* g_open_desktops = nullptr;
 
@@ -322,6 +326,20 @@ bool IsMttTarget(const DISPLAYCONFIG_PATH_INFO& path) {
          DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS &&
          InterfaceHardwareId(adapter.adapterDevicePath, L"Root\\MttVDD") &&
          InterfaceHardwareId(target.monitorDevicePath, L"MONITOR\\MTT1337");
+}
+
+const DISPLAYCONFIG_PATH_INFO* SelectMttTarget(const Snapshot& available,
+                                               DWORD* error) {
+  const DISPLAYCONFIG_PATH_INFO* selected = nullptr;
+  for (const auto& path : available.paths) {
+    if (!path.targetInfo.targetAvailable || !IsMttTarget(path)) continue;
+    if (selected && !SameTarget(*selected, path)) {
+      *error = ERROR_DUP_NAME;
+      return nullptr;
+    }
+    if (!selected || (path.flags & DISPLAYCONFIG_PATH_ACTIVE)) selected = &path;
+  }
+  return selected;
 }
 
 DWORD MakeIdleTopology(Snapshot* state) {
@@ -1066,26 +1084,49 @@ DWORD PrivacyDisplay::Begin(PrivacyDisplayInfo* info,
       error = RewriteStateOwnership(file.get(), original);
     }
     Snapshot available;
-    if (error == ERROR_SUCCESS)
-      error = Query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE, &available);
     const DISPLAYCONFIG_PATH_INFO* selected = nullptr;
-    for (const auto& path : available.paths) {
-      if (!path.targetInfo.targetAvailable || !IsMttTarget(path)) continue;
-      if (selected && !SameTarget(*selected, path)) { error = ERROR_DUP_NAME; break; }
-      if (!selected || (path.flags & DISPLAYCONFIG_PATH_ACTIVE)) selected = &path;
+    if (error == ERROR_SUCCESS) {
+      // Wait briefly for a just-enabled virtual display target to show up in
+      // the topology instead of failing the whole privacy session.
+      const ULONGLONG deadline = GetTickCount64() + kMttTargetWaitMs;
+      for (;;) {
+        error = Query(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE, &available);
+        if (error != ERROR_SUCCESS) break;
+        selected = SelectMttTarget(available, &error);
+        if (error != ERROR_SUCCESS || selected) break;
+        if (GetTickCount64() >= deadline) { error = ERROR_NOT_FOUND; break; }
+        Sleep(kMttTargetPollMs);
+      }
     }
-    if (error == ERROR_SUCCESS && !selected) error = ERROR_NOT_FOUND;
     Snapshot privacy;
     if (error == ERROR_SUCCESS) error = MakeOnlyTarget(*selected, size, &privacy);
     // Missing target timing is resolved by best-mode logic. Do not permit that
     // logic to silently lower the explicitly supplied source dimensions.
     if (error == ERROR_SUCCESS) error = Apply(&privacy, false, false);
     Snapshot current;
-    if (error == ERROR_SUCCESS) error = Query(kQueryFlags, &current);
-    if (error == ERROR_SUCCESS && !SameTargets(privacy, current)) error = ERROR_BAD_CONFIGURATION;
-    if (error == ERROR_SUCCESS && !ValidSnapshot(current)) error = ERROR_INVALID_DATA;
-    if (error == ERROR_SUCCESS && !PrivacySizeMatches(current, size))
-      error = ERROR_BAD_CONFIGURATION;
+    if (error == ERROR_SUCCESS) {
+      // The applied topology can take a moment to settle; verify with retries.
+      const ULONGLONG deadline = GetTickCount64() + kMttTargetWaitMs;
+      for (;;) {
+        const DWORD query_error = Query(kQueryFlags, &current);
+        if (query_error != ERROR_SUCCESS) {
+          if (GetTickCount64() >= deadline) { error = query_error; break; }
+          Sleep(kMttTargetPollMs);
+          continue;
+        }
+        const bool same = SameTargets(privacy, current);
+        const bool valid = ValidSnapshot(current);
+        const bool sized = PrivacySizeMatches(current, size);
+        if (same && valid && sized) break;
+        if (GetTickCount64() >= deadline) {
+          error = !same ? ERROR_BAD_CONFIGURATION
+                : !valid ? ERROR_INVALID_DATA
+                         : ERROR_BAD_CONFIGURATION;
+          break;
+        }
+        Sleep(kMttTargetPollMs);
+      }
+    }
     if (error == ERROR_SUCCESS) {
       const auto& path = current.paths.front();
       const auto& mode = current.modes[SourceIndex(path)].sourceMode;

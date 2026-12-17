@@ -710,6 +710,11 @@ bool BaoScreenPlugin::StartCaptureInternal(const CaptureConfig& cfg,
                             RemotePrivacyLockOnExit(), auto_unlock)) {
       if (error_out) *error_out = start_error;
       LogCaptureState("privacy_start_failed error=" + start_error);
+      if (start_error.rfind("capture_denied_5", 0) == 0) {
+        LogCaptureState(
+            "hint=authorization_invalid: baocode.exe changed or is not approved; "
+            "run Reauthorize.ps1 as administrator");
+      }
       if (was_privacy_active ||
           start_error.rfind("capture_denied_", 0) != 0) {
         remote_privacy_active_ = true;

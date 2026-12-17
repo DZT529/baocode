@@ -591,6 +591,54 @@ bool LoadApproval(Approval* approval) {
   return valid;
 }
 
+bool GetApprovalStamp(const wchar_t* file, FILETIME* stamp) {
+  HANDLE raw = CreateFileW(file, FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (raw == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info = {};
+  const bool ok = GetFileInformationByHandle(raw, &info) != 0;
+  CloseHandle(raw);
+  if (!ok) return false;
+  *stamp = info.ftLastWriteTime;
+  return true;
+}
+
+// Re-read the approval when its file changed (e.g. after --authorize-capture)
+// so a re-authorisation takes effect without restarting the service.
+bool ReloadApprovalIfChanged(Approval* approval, FILETIME* loaded_stamp) {
+  const std::wstring directory = ServiceDirectory();
+  if (directory.empty()) return false;
+  FILETIME stamp = {};
+  if (!GetApprovalStamp((directory + L"\\" + kApprovalFile).c_str(), &stamp))
+    return false;
+  if (CompareFileTime(&stamp, loaded_stamp) == 0) return false;
+  auto next = std::make_unique<Approval>();
+  if (!LoadApproval(next.get())) return false;  // partial write: retry later
+  *approval = *next;
+  *loaded_stamp = stamp;
+  return true;
+}
+
+void LogCaptureDenial(const wchar_t* reason) {
+  static ULONGLONG last_log = 0;
+  const ULONGLONG now = GetTickCount64();
+  if (last_log && now - last_log < 30000) return;
+  last_log = now;
+  wchar_t message[256] = {};
+  swprintf_s(message,
+      L"BaoCode secure capture request denied: %s "
+      L"(after an update run baocode-vdd-helper --authorize-capture)",
+      reason);
+  OutputDebugStringW(message);
+  HANDLE log = RegisterEventSourceW(nullptr, L"BaoCodePrivacy");
+  if (!log) return;
+  const wchar_t* strings[] = {message};
+  ReportEventW(log, EVENTLOG_ERROR_TYPE, 0, 1004, nullptr, 1, 0,
+               strings, nullptr);
+  DeregisterEventSource(log);
+}
+
 bool EnablePrivilege(const wchar_t* name) {
   HANDLE raw = nullptr;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
@@ -606,30 +654,44 @@ bool EnablePrivilege(const wchar_t* name) {
                                 nullptr) && GetLastError() == ERROR_SUCCESS;
 }
 
-DWORD AuthenticateCaller(HANDLE pipe, const Approval& approval, Caller* caller) {
+DWORD AuthenticateCaller(HANDLE pipe, const Approval& approval, Caller* caller,
+                         const wchar_t** deny_reason = nullptr) {
   ULONG pid = 0;
   ULONG pipe_session = 0;
   const DWORD console = WTSGetActiveConsoleSessionId();
   if (!console || console == 0xffffffff ||
       !GetNamedPipeClientProcessId(pipe, &pid) || !pid ||
       !GetNamedPipeClientSessionId(pipe, &pipe_session) ||
-      pipe_session != console) return ERROR_ACCESS_DENIED;
+      pipe_session != console) {
+    if (deny_reason) *deny_reason = L"pipe-session";
+    return ERROR_ACCESS_DENIED;
+  }
   caller->pid = pid;
   caller->process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
                                     SYNCHRONIZE, FALSE, pid));
   if (!caller->process ||
-      WaitForSingleObject(caller->process.get(), 0) != WAIT_TIMEOUT)
+      WaitForSingleObject(caller->process.get(), 0) != WAIT_TIMEOUT) {
+    if (deny_reason) *deny_reason = L"open-process";
     return ERROR_ACCESS_DENIED;
+  }
   HANDLE raw = nullptr;
-  if (!OpenProcessToken(caller->process.get(), TOKEN_QUERY, &raw))
+  if (!OpenProcessToken(caller->process.get(), TOKEN_QUERY, &raw)) {
+    if (deny_reason) *deny_reason = L"open-process-token";
     return ERROR_ACCESS_DENIED;
+  }
   Handle token(raw);
   if (!ReadIdentity(token.get(), &caller->identity) ||
       caller->identity.session != console ||
-      caller->identity.sid != approval.sid) return ERROR_ACCESS_DENIED;
+      caller->identity.sid != approval.sid) {
+    if (deny_reason) *deny_reason = L"caller-identity";
+    return ERROR_ACCESS_DENIED;
+  }
 
   // Bind the last pipe message to the same process token and interactive logon.
-  if (!ImpersonateNamedPipeClient(pipe)) return ERROR_ACCESS_DENIED;
+  if (!ImpersonateNamedPipeClient(pipe)) {
+    if (deny_reason) *deny_reason = L"impersonate";
+    return ERROR_ACCESS_DENIED;
+  }
   raw = nullptr;
   const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
   const BOOL reverted = RevertToSelf();
@@ -640,26 +702,51 @@ DWORD AuthenticateCaller(HANDLE pipe, const Approval& approval, Caller* caller) 
   }
   Identity peer;
   if (!opened || !ReadIdentity(peer_token.get(), &peer) ||
-      !SameIdentity(peer, caller->identity)) return ERROR_ACCESS_DENIED;
+      !SameIdentity(peer, caller->identity)) {
+    if (deny_reason) *deny_reason = L"peer-identity";
+    return ERROR_ACCESS_DENIED;
+  }
   raw = nullptr;
-  if (!WTSQueryUserToken(console, &raw)) return ERROR_ACCESS_DENIED;
+  if (!WTSQueryUserToken(console, &raw)) {
+    if (deny_reason) *deny_reason = L"wts-user-token";
+    return ERROR_ACCESS_DENIED;
+  }
   Handle console_token(raw);
   Identity console_identity;
   if (!ReadIdentity(console_token.get(), &console_identity) ||
-      !SameIdentity(console_identity, caller->identity)) return ERROR_ACCESS_DENIED;
+      !SameIdentity(console_identity, caller->identity)) {
+    if (deny_reason) *deny_reason = L"console-identity";
+    return ERROR_ACCESS_DENIED;
+  }
 
   std::vector<wchar_t> path(kPathCapacity);
   DWORD length = static_cast<DWORD>(path.size());
-  if (!QueryFullProcessImageNameW(caller->process.get(), 0, path.data(), &length))
+  if (!QueryFullProcessImageNameW(caller->process.get(), 0, path.data(), &length)) {
+    if (deny_reason) *deny_reason = L"query-image-name";
     return ERROR_ACCESS_DENIED;
+  }
   std::wstring canonical;
-  if (!OpenImage(std::wstring(path.data(), length), &caller->image, &canonical) ||
-      _wcsicmp(canonical.c_str(), approval.path) != 0) return ERROR_ACCESS_DENIED;
-  UCHAR digest[32] = {};
-  if (!Sha256(caller->image.get(), digest) ||
-      std::memcmp(digest, approval.sha256, sizeof(digest)) != 0 ||
-      WaitForSingleObject(caller->process.get(), 0) != WAIT_TIMEOUT)
+  if (!OpenImage(std::wstring(path.data(), length), &caller->image, &canonical)) {
+    if (deny_reason) *deny_reason = L"open-image";
     return ERROR_ACCESS_DENIED;
+  }
+  if (_wcsicmp(canonical.c_str(), approval.path) != 0) {
+    if (deny_reason) *deny_reason = L"path-mismatch";
+    return ERROR_ACCESS_DENIED;
+  }
+  UCHAR digest[32] = {};
+  if (!Sha256(caller->image.get(), digest)) {
+    if (deny_reason) *deny_reason = L"hash-read";
+    return ERROR_ACCESS_DENIED;
+  }
+  if (std::memcmp(digest, approval.sha256, sizeof(digest)) != 0) {
+    if (deny_reason) *deny_reason = L"hash-mismatch (baocode.exe changed; re-authorize)";
+    return ERROR_ACCESS_DENIED;
+  }
+  if (WaitForSingleObject(caller->process.get(), 0) != WAIT_TIMEOUT) {
+    if (deny_reason) *deny_reason = L"process-exited";
+    return ERROR_ACCESS_DENIED;
+  }
   return ERROR_SUCCESS;
 }
 
@@ -1224,6 +1311,9 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
   }
   auto approval = std::make_unique<Approval>();
   if (!LoadApproval(approval.get())) return;
+  FILETIME approval_stamp = {};
+  GetApprovalStamp((ServiceDirectory() + L"\\" + kApprovalFile).c_str(),
+                   &approval_stamp);
   const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" +
                             std::wstring(approval->sid) + L")";
   PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -1239,12 +1329,16 @@ void RunSecureCaptureBroker(HANDLE stop_event) {
   if (!pipe) return;
   std::vector<Worker> workers;
   while (WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT) {
+    ReloadApprovalIfChanged(approval.get(), &approval_stamp);
     if (!Accept(pipe.get(), stop_event, &workers, &privacy)) break;
     SecureCaptureRequest request;
     SecureCaptureReply reply;
     if (PipeIo(pipe.get(), stop_event, false, &request, sizeof(request), 2000)) {
       Caller caller;
-      reply.error_code = AuthenticateCaller(pipe.get(), *approval, &caller);
+      const wchar_t* deny_reason = nullptr;
+      reply.error_code = AuthenticateCaller(pipe.get(), *approval, &caller,
+                                            &deny_reason);
+      if (deny_reason) LogCaptureDenial(deny_reason);
       if (!reply.error_code && !ValidRequest(request))
         reply.error_code = ERROR_INVALID_PARAMETER;
       if (!reply.error_code) {
